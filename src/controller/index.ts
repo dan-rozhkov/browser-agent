@@ -7,3 +7,4 @@ export type { QaCheck, QaCheckResult, QaAssertResult, QaElementState } from "../
 export { parseQaChecks, evaluateQaChecks } from "../shared/qaChecks.js";
 export { describeElement } from "../shared/qaTargets.js";
 export { QA_TARGET_MAX_CHARS } from "../shared/qaChecks.js";
+export { SECRET_VALUE_MIN_CHARS, SECRET_VALUE_PLACEHOLDER } from "./secretValues.js";

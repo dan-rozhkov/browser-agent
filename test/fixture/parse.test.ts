@@ -104,3 +104,11 @@ describe("parsePageFixture review fixes", () => {
     expect(r).toEqual({ ok: false, error: "fixture.steps[0].key must not be empty" });
   });
 });
+
+describe("type step secret flag", () => {
+  it("keeps secret: true and drops any other value", () => {
+    const r = parsePageFixture({ version: 1, steps: [{ action: "type", selector: "#k", text: "x", secret: true }, { action: "type", selector: "#q", text: "y", secret: "yes" }] });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.value.steps).toEqual([{ action: "type", selector: "#k", text: "x", secret: true }, { action: "type", selector: "#q", text: "y" }]);
+  });
+});

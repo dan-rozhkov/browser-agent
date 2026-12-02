@@ -127,6 +127,18 @@ const SECRET_FIELD_JS = `
   }
 `;
 
+/** Known secret values spec: typed text into a one-time code or card field
+ * (autocomplete one-time-code, cc-number, cc-csc or cc-exp, any token of the
+ * attribute) is a secret too. Used by LOCATOR_JS and SELECTOR_JS for `op: "type"`. */
+const SECRET_AUTOCOMPLETE_JS = `
+  var PEN_SECRET_AUTOCOMPLETE = { "one-time-code": 1, "cc-number": 1, "cc-csc": 1, "cc-exp": 1 };
+  function penIsSecretAutocomplete(el) {
+    var tokens = String(el.getAttribute("autocomplete") || "").toLowerCase().split(/\\s+/);
+    for (var ti = 0; ti < tokens.length; ti++) if (PEN_SECRET_AUTOCOMPLETE[tokens[ti]] === 1) return true;
+    return false;
+  }
+`;
+
 /**
  * Shared `findByText` body, interpolated into both CLICK_JS and TYPE_JS
  * (kept as one TypeScript-side string so the two copies can't drift, even
@@ -1263,8 +1275,12 @@ const LABEL_HELPER_JS = `
       ancestors.push(node);
       node = node.parentElement;
     }
+    // A cut text ends with "…" (known secret values: the Node-side scrub masks a value prefix right before a cut mark).
+    function cut50(t) {
+      return t.length > 50 ? t.slice(0, 49) + "\u2026" : t;
+    }
     function clean(t) {
-      return (t || "").trim().replace(/\\s+/g, " ").slice(0, 50);
+      return cut50((t || "").trim().replace(/\\s+/g, " "));
     }
     for (var a = 0; a < ancestors.length; a++) {
       if ((ancestors[a].tagName || "").toLowerCase() !== "fieldset") continue;
@@ -1287,7 +1303,7 @@ const LABEL_HELPER_JS = `
           var gText = gRef ? clean(penCleanText(gRef)) : "";
           if (gText) gParts.push(gText);
         }
-        if (gParts.length) return gParts.join(" ").slice(0, 50);
+        if (gParts.length) return cut50(gParts.join(" "));
       }
     }
     return "";
@@ -1385,7 +1401,9 @@ const LABEL_HELPER_JS = `
       return own;
     }
     var suffix = penSliderSuffix(bounds);
-    var head = [penGroupContextOf(el) || (own ? "" : penNearbyTextOf(el)), own.slice(0, 40)].filter(Boolean).join(": ");
+    // A cut own label ends with "…" too (see penGroupContextOf's cut50).
+    var ownCut = own.length > 40 ? own.slice(0, 39) + "\u2026" : own;
+    var head = [penGroupContextOf(el) || (own ? "" : penNearbyTextOf(el)), ownCut].filter(Boolean).join(": ");
     return head ? head + " (" + suffix + ")" : suffix;
   }
 
@@ -2970,6 +2988,8 @@ export const FOCUSED_SELECT_KEY_JS = `(() => {
  */
 export const CLICK_RESOLVE_JS = `(() => {
   var args = ${ARGS_MARKER};
+  ${SECRET_FIELD_JS}
+  ${SECRET_AUTOCOMPLETE_JS}
 
   ${LOCATE_TARGET_JS}
   ${SCOPED_SIGNATURE_JS}
@@ -3061,6 +3081,8 @@ export const CLICK_RESOLVE_JS = `(() => {
   };
   if (typeof args.target === "string") result.matched = args.target;
   if (located.relocated) result.relocated = true;
+  // Known secret values spec: the typed text of a secret field must not reach a trace (read by the controller).
+  if (args.operation === "TYPE_TEXT" && (penIsSecretField(el) || penIsSecretAutocomplete(el))) result.secret = true;
   return result;
 })()`;
 
@@ -6667,6 +6689,80 @@ export const PASSWORD_MASK_JS = `(() => {
   return { changed: added > 0 };
 })()`;
 
+/** The attribute SECRET_VALUES_FIND_JS (isolated world) leaves on a field for SECRET_VALUES_ADOPT_JS (main world). */
+export const SECRET_MARK_ATTR = "data-pen-secret-mark";
+
+/** Known secret values (docs/specs/2026-12-02-known-secret-values-design.md),
+ * step 1 of 2. Runs ONLY in an isolated world (`executeJavaScriptIsolated`):
+ * its globals and DOM prototypes are its own, so a page script cannot patch a
+ * function or getter this script calls and read the values from its
+ * arguments. It stops before it touches a value when the document's
+ * `location.origin` (unforgeable) is not `args.origin`, the origin the
+ * controller picked the values for (the tab may have navigated in between).
+ * Every input/textarea of the top document and its open shadow roots whose
+ * `.value` contains one of `args.values` gets `SECRET_MARK_ATTR` =
+ * `args.nonce`. Returns `{ found }` (a count) or `{ skipped: true }`, never a
+ * value. Never throws. */
+export const SECRET_VALUES_FIND_JS = `(() => {
+  var args = ${ARGS_MARKER};
+  try {
+    if (location.origin !== args.origin) return { skipped: true };
+  } catch (err) {
+    return { skipped: true };
+  }
+  ${DEEP_QUERY_HELPER_JS}
+  var found = 0;
+  try {
+    // A tag a failed earlier run left behind goes first: only this run's fields carry the attribute.
+    var stale = deepQueryAll(document, "[${SECRET_MARK_ATTR}]");
+    for (var si = 0; si < stale.length; si++) stale[si].removeAttribute("${SECRET_MARK_ATTR}");
+    var values = args.values;
+    var fields = deepQueryAll(document, "input, textarea");
+    for (var i = 0; i < fields.length; i++) {
+      var v = fields[i].value;
+      if (typeof v !== "string" || v === "") continue;
+      for (var k = 0; k < values.length; k++) {
+        if (v.indexOf(values[k]) !== -1) {
+          fields[i].setAttribute("${SECRET_MARK_ATTR}", String(args.nonce));
+          found++;
+          break;
+        }
+      }
+    }
+  } catch (err) {
+    // best effort: the Node side scrubs the output anyway
+  }
+  return { found: found };
+})()`;
+
+/** Known secret values, step 2 of 2, in the page's main world: it gets only
+ * `args.nonce`, never a value. Every element with `SECRET_MARK_ATTR` loses the
+ * attribute; the ones whose attribute equals the nonce go into the
+ * per-document WeakSet (`penMarkSecret`), so `penIsSecretField` hides them in
+ * the snapshot, the screenshot mask, the capture and assert. A page that
+ * copied the nonce onto another field only makes that field hidden too.
+ * Returns `{ marked }`. Never throws. */
+export const SECRET_VALUES_ADOPT_JS = `(() => {
+  var args = ${ARGS_MARKER};
+  ${DEEP_QUERY_HELPER_JS}
+  ${SECRET_FIELD_JS}
+  var marked = 0;
+  try {
+    var els = deepQueryAll(document, "[${SECRET_MARK_ATTR}]");
+    for (var i = 0; i < els.length; i++) {
+      var mine = els[i].getAttribute("${SECRET_MARK_ATTR}") === args.nonce;
+      els[i].removeAttribute("${SECRET_MARK_ATTR}");
+      if (mine) {
+        penMarkSecret(els[i]);
+        marked++;
+      }
+    }
+  } catch (err) {
+    // best effort
+  }
+  return { marked: marked };
+})()`;
+
 /** Hides (or restores) the agent-cursor overlay root so a screenshot never
  * shows its glow/ripple. `changed` is true only when the overlay exists
  * and its visibility actually flipped. Never throws. */
@@ -7915,6 +8011,8 @@ const DOC_MARKER_FN_JS = `
  */
 export const SELECTOR_JS = `(() => {
   var args = ${ARGS_MARKER};
+  ${SECRET_FIELD_JS}
+  ${SECRET_AUTOCOMPLETE_JS}
 
   ${LOCATE_TARGET_JS}
   ${DOC_MARKER_FN_JS}
@@ -8003,6 +8101,8 @@ export const SELECTOR_JS = `(() => {
       if (!textual) return { ok: false, reason: "unsupported" };
     }
     var out = { ok: true };
+    // The journal flags the typed text of a secret field (known secret values spec).
+    if (args.op === "type" && (penIsSecretField(el) || penIsSecretAutocomplete(el))) out.secret = true;
     if (args.op === "select") {
       if (tagName !== "select") return { ok: false, reason: "unsupported" };
       var value = null;
@@ -8047,7 +8147,8 @@ export const SELECTOR_JS = `(() => {
  * Answer: `{ ok: true, locator, secret?: true, value?: string }` or
  * `{ ok: false, reason }` with reason `not-found`, `shadow`, `iframe` or
  * `no-unique`. `secret` marks a secret field (its typed text must not be
- * recorded). For `args.op === "select"`, `value` is the value of the first
+ * recorded; for `op: "type"` also a field with autocomplete one-time-code,
+ * cc-number, cc-csc or cc-exp). For `args.op === "select"`, `value` is the value of the first
  * option whose text equals `args.optionText`.
  */
 export const LOCATOR_JS = `(() => {
@@ -8058,6 +8159,7 @@ export const LOCATOR_JS = `(() => {
 
   var SCAN_CAP = 5000;
   var MAX_LEN = 80;
+  ${SECRET_AUTOCOMPLETE_JS}
 
   function esc(s) {
     s = String(s);
@@ -8206,7 +8308,7 @@ export const LOCATOR_JS = `(() => {
     var locator = locatorFor(el);
     if (!locator) return { ok: false, reason: "no-unique" };
     var out = { ok: true, locator: locator };
-    if (penIsSecretField(el)) out.secret = true;
+    if (penIsSecretField(el) || (args.op === "type" && penIsSecretAutocomplete(el))) out.secret = true;
     if (args.op === "select" && String(el.tagName).toLowerCase() === "select" && typeof args.optionText === "string") {
       for (var oi = 0; oi < el.options.length; oi++) {
         if (el.options[oi].text === args.optionText) { out.value = el.options[oi].value; break; }

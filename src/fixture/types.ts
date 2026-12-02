@@ -29,7 +29,7 @@ export type FixtureStep =
   | { action: "goto"; url: string }
   | { action: "click"; selector: string }
   /** Native value setter, then `input` and `change` events. */
-  | { action: "type"; selector: string; text: string }
+  | { action: "type"; selector: string; text: string; /** The text is a secret (a secret field, or a known secret value): a trace never keeps it. */ secret?: true }
   /** Sets a `<select>` by option value (native setter), then `input` and `change` events. */
   | { action: "select"; selector: string; value: string }
   | { action: "press"; key: string; selector?: string }

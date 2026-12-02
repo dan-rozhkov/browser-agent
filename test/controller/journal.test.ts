@@ -1399,3 +1399,25 @@ describe("upload", () => {
     expect(ok(await controller.captureCheckpoint()).complete).toBe(true);
   });
 });
+
+describe("known secret values in the journal", () => {
+  it("a type step whose text holds a known value, or whose field SELECTOR_JS found secret, gets secret: true", async () => {
+    const { controller, state, page } = rig();
+    page.sendCdp = async () => {};
+    const base = state.selector;
+    state.selector = (args) => (args.target === "otp" ? { ...base(args), secret: true } : base(args));
+    controller.addSecretValues(["tok-9988776655"]);
+    controller.startJournal();
+    await controller.act({ action: "type", target: "key", text: "tok-9988776655" });
+    await controller.act({ action: "type", target: "otp", text: "123456" });
+    await controller.act({ action: "type", target: "q", text: "shoes" });
+    const r = ok(await controller.captureCheckpoint());
+    // The host's fixture keeps the text (it holds secrets by design); the flag keeps it out of traces.
+    expect(r.fixture.steps).toEqual([
+      wf("#key"), { action: "type", selector: "#key", text: "tok-9988776655", secret: true },
+      wf("#otp"), { action: "type", selector: "#otp", text: "123456", secret: true },
+      wf("#q"), { action: "type", selector: "#q", text: "shoes" },
+    ]);
+    expect(r.summary).not.toContain("tok-9988776655");
+  });
+});

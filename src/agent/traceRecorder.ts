@@ -22,6 +22,8 @@ import {
   isSecretHeaderName,
   isSecretKeyName,
   redactTraceArgsTracked,
+  redactTypedTextOfAct,
+  withAllTypedTextRedacted,
   redactTraceRequest,
   redactTraceUrl,
   urlHasSecret,
@@ -456,7 +458,7 @@ function reproFixtureSteps(steps: unknown): ReproFixtureStep[] | undefined {
         break;
       case "type":
         if (typeof st.selector === "string") {
-          const secret = isSecretFieldName(st.selector) || typeof st.text !== "string";
+          const secret = st.secret === true || isSecretFieldName(st.selector) || typeof st.text !== "string";
           out.push({ action: "type", selector: st.selector, ...(secret ? { secret: true as const } : { text: st.text }) });
         }
         break;
@@ -857,6 +859,18 @@ export function createBrowseTraceRecorder(opts: BrowseTraceRecorderOptions): Bro
             parsed = withoutRepro;
             step.output = JSON.stringify(withoutRepro);
           }
+          // A typed action the controller marked secret: the text leaves the args, and the step gets no frame or DOM.
+          // A typed action without a controller result (failed before it ran) loses its text too (fail closed).
+          if (call.toolName === "browse_act") {
+            const failed = end.error !== undefined || typeof parsed.error === "string";
+            const completed = end.error === undefined && typeof parsed.completed === "number" ? Math.max(0, Math.floor(parsed.completed)) : 0;
+            const marked = redactTypedTextOfAct(call.input, args, reproCapture, { failed, completed });
+            if (marked.changed) {
+              args = marked.args;
+              step.args = args;
+            }
+            if (marked.secret) typedSecret = true;
+          }
           if (typeof parsed.error === "string") {
             step.ok = false;
             step.error = capTraceText(parsed.error, BROWSE_TRACE_ERROR_MAX_CHARS);
@@ -996,7 +1010,8 @@ export function createBrowseTraceRecorder(opts: BrowseTraceRecorderOptions): Bro
         ...(end.error !== undefined ? { error: capTraceText(String(end.error), BROWSE_TRACE_ERROR_MAX_CHARS) } : {}),
         ...(opts.labels ? { labels: { ...opts.labels } } : {}),
         // Calls still pending are steps that did not finish.
-        steps: slots.map((s) => (s.open ? { ...s.step, endedAt } : s.step)),
+        // A pending browse_act never got its capture: its typed text may be a secret, so it is dropped (fail closed).
+        steps: slots.map((s) => (s.open ? { ...s.step, endedAt, ...(s.step.tool === "browse_act" ? { args: withAllTypedTextRedacted(s.step.args) } : {}) } : s.step)),
         frames,
         ...(doms.length > 0 ? { doms } : {}),
         console: consoleLog.entries,

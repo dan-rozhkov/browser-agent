@@ -9,6 +9,7 @@ import { QA_ASSERT_TOOL, QA_ITEMS_MAX, QA_ITEM_ID_MAX_CHARS, QA_ITEM_REASON_MAX_
 import { createSnapshotTracker, isIndexCheck } from "../shared/qaTargets.js";
 import type { QaCheckRecord, QaOutcome, QaResult, QaStep, QaVerdictItem } from "./qaTypes.js";
 import { createSeenList, harvestDiagnostics } from "../shared/diagnostics.js";
+import { REPRO_KEY, redactTraceArgsTracked, redactTypedTextOfAct, withAllTypedTextRedacted, type TraceRedactionState } from "../shared/trace.js";
 import { parseJsonObject, singleUseTool, type BrowseAgentExtraToolHooks, type BrowseAgentToolCall } from "./session.js";
 
 export * from "./qaChecks.js";
@@ -246,6 +247,15 @@ export interface StepRecorder extends QaFinalSink {
 export function createStepRecorder(now: () => number = Date.now): StepRecorder {
   // One record per call, in call order: the step, when it started, and whether it is still running.
   const slots: { step: QaStep; started: number; open: boolean }[] = [];
+  // Typed text: the trace recorder's redaction (secret-looking fields, with memory of the focused field).
+  const redactState: TraceRedactionState = { secretFocus: false };
+  const argsOf = (input: unknown): unknown => {
+    try {
+      return cutText(redactTraceArgsTracked(input, redactState).value);
+    } catch {
+      return "[unavailable]";
+    }
+  };
   const consoleErrors = createSeenList(DIAGNOSTICS_MEMORY, QA_RESULT_MAX_DIAGNOSTICS);
   const failedRequests = createSeenList(DIAGNOSTICS_MEMORY, QA_RESULT_MAX_DIAGNOSTICS);
   const checks: QaCheckRecord[] = [];
@@ -302,21 +312,32 @@ export function createStepRecorder(now: () => number = Date.now): StepRecorder {
         };
       }
       // The slot is taken when the call starts, so parallel calls keep their order.
-      const slot = { step: { index: slots.length + 1, tool: call.toolName, args: cutText(call.input), ok: false, error: "did not finish", ms: 0 } as QaStep, started: now(), open: true };
+      const slot = { step: { index: slots.length + 1, tool: call.toolName, args: argsOf(call.input), ok: false, error: "did not finish", ms: 0 } as QaStep, started: now(), open: true };
       slots.push(slot);
       return (result) => {
         const step: QaStep = { index: slot.step.index, tool: call.toolName, args: slot.step.args, ok: true, ms: Math.max(0, now() - slot.started) };
+        let parsed: Record<string, unknown> = {};
         if (result.error !== undefined) {
           step.ok = false;
           step.error = browseAgentErrorMessage(result.error);
         } else {
-          const parsed = parseJsonObject(result.output ?? "");
+          parsed = parseJsonObject(result.output ?? "");
           harvestDiagnostics(parsed, consoleErrors, failedRequests);
           snapshots.observe(parsed, call.toolName);
           const error = parsed.error;
           if (typeof error === "string") {
             step.ok = false;
             step.error = browseAgentErrorMessage(error);
+          }
+        }
+        // Known secret values: the controller's secret mark, or no controller result, drops the typed text (as the trace does).
+        if (call.toolName === "browse_act") {
+          try {
+            const completed = result.error === undefined && typeof parsed.completed === "number" ? Math.max(0, Math.floor(parsed.completed)) : 0;
+            const marked = redactTypedTextOfAct(call.input, step.args, parsed[REPRO_KEY], { failed: !step.ok, completed });
+            if (marked.changed) step.args = marked.args;
+          } catch {
+            step.args = withAllTypedTextRedacted(step.args);
           }
         }
         slot.step = step;
@@ -331,7 +352,10 @@ export function createStepRecorder(now: () => number = Date.now): StepRecorder {
       }
     },
     steps() {
-      return slots.map((s) => (s.open ? { ...s.step, ms: Math.max(0, now() - s.started) } : s.step));
+      // A browse_act still running has no controller result yet: its typed text is dropped (fail closed).
+      return slots.map((s) =>
+        s.open ? { ...s.step, ms: Math.max(0, now() - s.started), ...(s.step.tool === "browse_act" ? { args: withAllTypedTextRedacted(s.step.args) } : {}) } : s.step,
+      );
     },
   };
 }

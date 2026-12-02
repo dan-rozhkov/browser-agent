@@ -125,7 +125,7 @@ export type ReproLocator =
 /** Why a step cannot be replayed (the page script's reasons, plus the recorder's). */
 export type ReproGapReason = "iframe" | "shadow" | "not-found" | "no-unique" | string;
 
-/** What the controller adds to an `act` / `assert` result when `args.repro` is true. Never reaches the model. */
+/** What the controller adds to an `act` / `assert` result when `args.repro` is true (and `{ secret: true }` for a secret type without it). Never reaches the model. */
 export interface ReproCapture {
   /** `act`: the target element. */
   locator?: ReproLocator;
@@ -133,7 +133,10 @@ export interface ReproCapture {
   gap?: ReproGapReason;
   /** `act` select: the value of the chosen option. */
   value?: string;
-  /** `act` type: the field is a secret field (password, OTP, card); the text must not be recorded. */
+  /**
+   * `act` type: the text is a secret (a secret field: password, OTP, card; or text holding a known secret value); it
+   * must not be recorded. Set with or without `repro` and also on a failed type: then the capture may hold only this.
+   */
   secret?: true;
   /** `act` viewport: the size after the action. */
   viewport?: { width: number; height: number };
@@ -740,3 +743,73 @@ export function parseBrowseTrace(value: unknown): { trace: BrowseTrace } | { err
   if (problem) return { error: problem };
   return { trace: value as unknown as BrowseTrace };
 }
+
+// ---- Known secret values: typed text of browse_act calls (trace recorder and QA step trail) ----
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+/** `args` with `text`/`value` of a typed entry replaced by "[redacted]" (a copy; `args` itself when it is not an object). */
+export function withTypedTextRedacted(args: unknown): unknown {
+  if (!isPlainObject(args)) return args;
+  const out: Record<string, unknown> = { ...args };
+  for (const key of ["text", "value"] as const) if (typeof out[key] === "string") out[key] = "[redacted]";
+  return out;
+}
+
+/** Fail closed for a `browse_act` step still open at `finish()` (its capture never came): every typed text leaves the args. */
+export function withAllTypedTextRedacted(args: unknown): unknown {
+  if (!isPlainObject(args)) return args;
+  if (Array.isArray(args.actions)) {
+    return { ...args, actions: args.actions.map((a) => (isPlainObject(a) && a.action === "type" ? withTypedTextRedacted(a) : a)) };
+  }
+  return args.action === "type" ? withTypedTextRedacted(args) : args;
+}
+
+/**
+ * Known secret values spec, for one finished `browse_act`. A typed action loses its text in the recorded args when
+ * - the controller capture marks it secret (`ReproCapture.secret`: a secret field, text holding a known secret value,
+ *   a one-time code / card field): `secret: true`, and the step then gets no frame or DOM; or
+ * - it has no controller result to say it is not (fail closed, `secret` stays false): a single `type` whose step
+ *   failed or threw, and a batch entry at or after the one the batch stopped at (or every entry when the batch was
+ *   refused before it started, or threw).
+ * A successful type without the mark keeps its text.
+ */
+export function redactTypedTextOfAct(
+  input: unknown,
+  args: unknown,
+  capture: unknown,
+  outcome: { failed: boolean; completed?: number },
+): { args: unknown; secret: boolean; changed: boolean } {
+  if (!isPlainObject(input)) return { args, secret: false, changed: false };
+  const cap = isPlainObject(capture) ? capture : {};
+  if (Array.isArray(input.actions)) {
+    const caps = Array.isArray(cap.batch) ? cap.batch : [];
+    const redList = isPlainObject(args) && Array.isArray(args.actions) ? args.actions : undefined;
+    const ran = outcome.completed ?? 0;
+    let secret = false;
+    let changed = false;
+    const nextList = redList ? [...redList] : undefined;
+    input.actions.forEach((entry, i) => {
+      if (!isPlainObject(entry) || entry.action !== "type") return;
+      const c = caps[i];
+      const marked = isPlainObject(c) && c.secret === true;
+      if (marked) secret = true;
+      if (!marked && i < ran) return;
+      if (nextList && i < nextList.length) {
+        const next = withTypedTextRedacted(nextList[i]);
+        if (JSON.stringify(next) !== JSON.stringify(nextList[i])) changed = true;
+        nextList[i] = next;
+      }
+    });
+    if (!changed) return { args, secret, changed: false };
+    return { args: isPlainObject(args) ? { ...args, actions: nextList } : args, secret, changed: true };
+  }
+  if (input.action !== "type") return { args, secret: false, changed: false };
+  const secret = cap.secret === true;
+  if (!secret && !outcome.failed) return { args, secret: false, changed: false };
+  const next = withTypedTextRedacted(args);
+  return { args: next, secret, changed: JSON.stringify(next) !== JSON.stringify(args) };
+}
+

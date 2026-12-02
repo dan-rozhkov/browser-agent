@@ -57,6 +57,7 @@ import {
   v1Shape,
 } from "./captureCss.js";
 import { validateUploadFiles, type UploadPayloadFile } from "./uploadFiles.js";
+import { SecretValueStore, originOf } from "./secretValues.js";
 import { isPlaceholderPageUrl } from "../shared/placeholderUrl.js";
 import { parseKeySpec, resolveNamedKey, keyDispatchOptions, dispatchKeyPair as dispatchKeyPairShared, type ParsedKeySpec } from "./keys.js";
 import {
@@ -102,6 +103,8 @@ import {
   LOCATOR_JS,
   DOC_MARKER_JS,
   BOX_VISIBLE_JS,
+  SECRET_VALUES_FIND_JS,
+  SECRET_VALUES_ADOPT_JS,
 } from "./pageScripts.js";
 
 const randomUUID = () => globalThis.crypto.randomUUID();
@@ -1463,6 +1466,10 @@ export class BrowserController {
    * public `act`/`perform` entry points, which surface it on their result. */
   private relocatedThisCommand = false;
 
+  /** Set by `dispatchType` when CLICK_RESOLVE_JS reports the field secret (a password-like or marked field, a
+   * one-time-code / card autocomplete); read and cleared by `act` (known secret values spec). */
+  private typedIntoSecretField = false;
+
   /** Second-pass review finding 8: a FIFO queue every public command
    * (open/act/findImages/snapshot/perform/read/screenshot/tabs) runs
    * through, via `runExclusive` — nothing previously serialized concurrent
@@ -1508,6 +1515,96 @@ export class BrowserController {
    * for that work to settle — bounded by OVERRUN_GRACE_MS, since the work
    * may be blocked forever (a page script behind a dialog). */
   private overrun: Promise<void> | null = null;
+
+  /** Known secret values (`addSecretValues`). Never logged, returned or put into an error. */
+  private readonly secrets = new SecretValueStore();
+
+  /**
+   * Adds real secret values the host knows (the password its saved-login fill typed). Values shorter than 4 chars
+   * are ignored. From now on every string a command returns has each occurrence replaced by `[secret]` (image data
+   * aside: the screenshot mask covers images). With `origin` (`scheme://host[:port]`), the values are also handed to
+   * the top document of a page of exactly that origin before a snapshot, a screenshot, a capture and an assert, so
+   * the field holding one is hidden like a password field. Values are never sent to a page of another origin.
+   * Throws a `TypeError` for an origin that is not `scheme://host[:port]` (the message never holds a value).
+   */
+  addSecretValues(values: string[], opts?: { origin?: string }): void {
+    this.secrets.add(values, opts?.origin);
+  }
+
+  /** Forgets every value `addSecretValues` added (call it when the agent session ends or resets). */
+  clearSecretValues(): void {
+    this.secrets.clear();
+  }
+
+  /** `runExclusive`, then the result (or the error) scrubbed of known secret values. */
+  private runScrubbed<T>(fn: () => Promise<T>): Promise<T> {
+    return this.scrubbed(this.runExclusive(fn));
+  }
+
+  /** `p`'s value, or its error, scrubbed of known secret values. */
+  private scrubbed<T>(p: Promise<T>): Promise<T> {
+    return p.then(
+      (value) => this.secrets.scrub(value),
+      (err: unknown) => {
+        throw this.secrets.scrubError(err);
+      },
+    );
+  }
+
+  /**
+   * Before a script that reads field values (snapshot, screenshot mask, capture, assert): when the TOP document's
+   * origin has known values, the fields that hold one are marked secret. The origin is read from `page.getURL()`.
+   * The values go ONLY to SECRET_VALUES_FIND_JS in an isolated world (`executeJavaScriptIsolated`), which checks
+   * `location.origin` again before it touches a value and tags the matching fields with a random nonce; the main
+   * world (SECRET_VALUES_ADOPT_JS) gets only the nonce and puts the tagged fields into the secret WeakSet. Each step
+   * is bounded by JOURNAL_MARKER_TIMEOUT_MS. After a failed adopt a cleanup (adopt with no nonce) removes the tags.
+   *
+   * Returns `"none"` (no values for this origin, or the find saw another origin), `"done"`, or `"failed"` (no
+   * isolated world, a timeout, an error): the screenshot mask fails closed on `"failed"`; other readers go on, as
+   * their text output is scrubbed anyway.
+   */
+  private async markSecretFields(page: BrowserPageHandle): Promise<"none" | "done" | "failed"> {
+    if (this.secrets.empty) return "none";
+    let origin: string | null = null;
+    try {
+      origin = originOf(page.getURL());
+    } catch {
+      return "failed";
+    }
+    const values = this.secrets.forOrigin(origin);
+    if (values.length === 0 || origin === null) return "none";
+    if (!page.executeJavaScriptIsolated) return "failed";
+    const nonce = randomUUID();
+    const isolated = page.executeJavaScriptIsolated.bind(page);
+    let find: { done: true; value: unknown } | { done: false };
+    try {
+      find = await boundedCall(
+        () => isolated(SECRET_VALUES_FIND_JS.replace(ARGS_MARKER, () => JSON.stringify({ origin, values, nonce }))),
+        JOURNAL_MARKER_TIMEOUT_MS,
+      );
+    } catch {
+      // never surface the script (it holds the values)
+      return "failed";
+    }
+    if (!find.done || !isRecord(find.value)) return "failed";
+    if (find.value.skipped === true) return "none";
+    if (typeof find.value.found !== "number") return "failed";
+    if (find.value.found === 0) return "done";
+    const adopt = async (n: string | null) =>
+      boundedCall(() => page.executeJavaScript(SECRET_VALUES_ADOPT_JS.replace(ARGS_MARKER, () => JSON.stringify({ nonce: n }))), JOURNAL_MARKER_TIMEOUT_MS);
+    try {
+      const done = await adopt(nonce);
+      if (done.done && isRecord(done.value) && typeof done.value.marked === "number") return "done";
+    } catch {
+      // cleaned up below
+    }
+    try {
+      await adopt(null);
+    } catch {
+      // best effort: a tag left behind marks nothing (a later find removes it, the capture drops data-pen-* attributes)
+    }
+    return "failed";
+  }
 
   private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
     const start = (): Promise<T> => {
@@ -1741,7 +1838,7 @@ export class BrowserController {
    * internal "new"+url case calls `openUnlocked` directly instead of this. */
   async open(args: unknown): Promise<BrowserCommandResult> {
     // Errors and failed requests the page load produced belong to THIS command, not to the next `act`.
-    return this.runExclusive(() => this.openUnlocked(args, true));
+    return this.runScrubbed(() => this.openUnlocked(args, true));
   }
 
   /**
@@ -1809,7 +1906,7 @@ export class BrowserController {
    * is refused as stale). Never rejects: a failure is `{ ok: false, error }`.
    */
   async applyFixture(fixture: PageFixture, opts?: FixtureApplyOptions): Promise<FixtureApplyResult> {
-    return this.runExclusive(async () => {
+    return this.runScrubbed(async () => {
       // This apply owns the "in flight" mark from its first line: a `releaseFixture()` that arrives during the
       // early phase (the wait for a previous apply, the journal pre-read) must reach it too, not queue behind it.
       const applyToken = Symbol("fixture-apply");
@@ -2018,8 +2115,8 @@ export class BrowserController {
     // One generation step per release: a `viewport` action still running (a timed-out one keeps going) must not install after it.
     if (token === undefined || this.fixtureActive?.token === token) this.actGeneration += 1;
     // An apply holds the queue (and may hang until its deadline): a release without a token must reach it, not wait behind it.
-    if (token === undefined && this.fixtureApplyInFlight !== null) return this.releaseFixtureUnlocked(token);
-    return this.runExclusive(() => this.releaseFixtureUnlocked(token));
+    if (token === undefined && this.fixtureApplyInFlight !== null) return this.scrubbed(this.releaseFixtureUnlocked(token));
+    return this.runScrubbed(() => this.releaseFixtureUnlocked(token));
   }
 
   /** `releaseFixture` inside the command queue (`applyFixture` already holds it). `waitFor` replaces the in-flight apply to wait for. */
@@ -2097,7 +2194,8 @@ export class BrowserController {
    * cookies and storage (read at the last new document, NOT now: a replayed
    * step would apply a storage change twice), the other tabs' URLs and the
    * recorded steps. For the host only: it holds cookie values, storage values
-   * and typed text. `summary` and `gap` are safe for a model. Never rejects.
+   * and typed text (the fixture is not scrubbed of known secret values). `summary` and `gap` are safe for a model
+   * (scrubbed). Never rejects.
    * With a `token`, a journal that belongs to another owner is refused.
    */
   async captureCheckpoint(token?: string): Promise<CheckpointResult> {
@@ -2115,9 +2213,16 @@ export class BrowserController {
       if (!tab || !tab.base) return { ok: false as const, error: "the journal has no page to checkpoint (no browser tab is open)" };
       try {
         const tabs = (await this.listPagesSafe()).filter((t) => !t.current).map((t) => t.url);
-        return { ok: true as const, ...tab.build(tabs, this.activeEmulation()) };
+        // The fixture is for the host and stays as it is; the model-safe texts are scrubbed of known secret values.
+        const built = tab.build(tabs, this.activeEmulation());
+        return {
+          ok: true as const,
+          ...built,
+          summary: this.secrets.scrubText(built.summary),
+          ...(built.gap !== undefined ? { gap: this.secrets.scrubText(built.gap) } : {}),
+        };
       } catch (err) {
-        return { ok: false as const, error: redactUrls(`capturing the checkpoint failed: ${toMessage(err)}`) };
+        return { ok: false as const, error: this.secrets.scrubText(redactUrls(`capturing the checkpoint failed: ${toMessage(err)}`)) };
       }
     });
   }
@@ -2513,7 +2618,11 @@ export class BrowserController {
       const selector = found.selector;
       let step: FixtureStep;
       if (a.op === "click") step = { action: "click", selector };
-      else if (a.op === "type") step = { action: "type", selector, text: a.text ?? "" };
+      else if (a.op === "type") {
+        // Known secret values spec: the host keeps the text (the fixture holds secrets); the flag keeps it out of traces.
+        const secret = found.secret === true || this.secrets.contains(a.text ?? "");
+        step = { action: "type", selector, text: a.text ?? "", ...(secret ? { secret: true as const } : {}) };
+      }
       else if (a.op === "select") step = { action: "select", selector, value: typeof found.optionValue === "string" ? found.optionValue : "" };
       else step = { action: "press", key: a.key ?? "", selector };
       // Async content (an autocomplete list) is not there yet when the replay runs back to back.
@@ -2552,7 +2661,7 @@ export class BrowserController {
   /** Second-pass review finding 8: public entry point — serializes onto the
    * command queue and delegates to `actUnlocked`. */
   async act(args: unknown): Promise<BrowserCommandResult> {
-    return this.runExclusive(async () => {
+    return this.runScrubbed(async () => {
       this.relocatedThisCommand = false;
       // `repro` is a host-only flag (Playwright spec export): taken out before the action sees the args.
       let actArgs = args;
@@ -2563,8 +2672,29 @@ export class BrowserController {
         actArgs = rest;
       }
       // The locator is computed BEFORE the action (a click can remove the element).
-      const capture = repro ? await this.captureActRepro(actArgs) : undefined;
-      let result = this.withRelocated(await this.actUnlocked(actArgs));
+      let capture = repro ? await this.captureActRepro(actArgs) : undefined;
+      // A locator that names the element by a known secret value (its text, label, testid...) must not reach a trace.
+      if (capture && this.holdsSecret([capture.locator, capture.value])) {
+        capture = { gap: "secret", ...(capture.secret ? { secret: true as const } : {}) };
+      }
+      // Known secret values spec: a `type` whose text holds a known value, or whose field is secret (the repro locator
+      // before the action, or CLICK_RESOLVE_JS while typing: `typedIntoSecretField`), reports `__repro.secret` with or
+      // without `repro` and also when it fails, so a trace never keeps its text.
+      const typedText = isRecord(actArgs) && actArgs.action === "type" && typeof actArgs.text === "string" ? actArgs.text : undefined;
+      this.typedIntoSecretField = false;
+      let secretTyped = typedText !== undefined && (capture?.secret === true || this.secrets.contains(typedText));
+      let result: BrowserCommandResult;
+      try {
+        result = this.withRelocated(await this.actUnlocked(actArgs));
+      } catch (err) {
+        // A throw would lose the marker on its way to the trace: a secret type resolves `{ error }` instead.
+        secretTyped ||= typedText !== undefined && this.typedIntoSecretField;
+        if (!secretTyped) throw err;
+        result = errorResult(toMessage(err));
+      }
+      secretTyped ||= typedText !== undefined && this.typedIntoSecretField;
+      this.typedIntoSecretField = false;
+      if (secretTyped && capture) capture = { ...capture, secret: true };
       if (capture && !("error" in result)) {
         const viewport = isRecord(result.viewport) ? result.viewport : undefined;
         const extra: ReproCapture =
@@ -2574,6 +2704,10 @@ export class BrowserController {
               : {}
             : capture;
         if (Object.keys(extra).length > 0) result = { ...result, [REPRO_KEY]: extra };
+      }
+      if (secretTyped) {
+        const prev = isRecord(result[REPRO_KEY]) ? result[REPRO_KEY] : {};
+        result = { ...result, [REPRO_KEY]: { ...prev, secret: true } };
       }
       // Wave 3 reliability, item 3: drained once, at the outermost public
       // entry point — see mergeDiagnostics's doc comment.
@@ -2616,6 +2750,14 @@ export class BrowserController {
     } catch {
       return { gap: "not-found" };
     }
+  }
+
+  /** True when any string in `value` (nested, bounded) contains a known secret value. */
+  private holdsSecret(value: unknown, depth = 0): boolean {
+    if (this.secrets.empty) return false;
+    if (typeof value === "string") return this.secrets.contains(value);
+    if (!value || typeof value !== "object" || depth > 6) return false;
+    return Object.values(value as Record<string, unknown>).some((v) => this.holdsSecret(v, depth + 1));
   }
 
   /** A `LOCATOR_JS` answer as a `ReproCapture`. */
@@ -3157,6 +3299,7 @@ export class BrowserController {
     }
     const located = await this.executeScript(page, "CLICK_RESOLVE_JS", { ...locateArgs, operation: "TYPE_TEXT" });
     if ("error" in located) return located;
+    if (located.secret === true) this.typedIntoSecretField = true;
 
     // Code review finding 4: check editability BEFORE any trusted click —
     // a trusted CDP click was previously sent to "focus" the target first,
@@ -4559,7 +4702,7 @@ export class BrowserController {
   /** Second-pass review finding 8: public entry point — serializes onto the
    * command queue and delegates to `findImagesUnlocked`. */
   async findImages(args: unknown): Promise<BrowserCommandResult> {
-    return this.runExclusive(() => this.findImagesUnlocked(args));
+    return this.runScrubbed(() => this.findImagesUnlocked(args));
   }
 
   private async findImagesUnlocked(args: unknown): Promise<BrowserCommandResult> {
@@ -4620,7 +4763,7 @@ export class BrowserController {
    * page-script `{ error }`, surfaced here exactly like any other page
    * error, not silently widened to a whole-page read. */
   async read(args: unknown): Promise<BrowserCommandResult> {
-    return this.runExclusive(() => this.readUnlocked(args));
+    return this.runScrubbed(() => this.readUnlocked(args));
   }
 
   private async readUnlocked(args: unknown): Promise<BrowserCommandResult> {
@@ -4665,7 +4808,7 @@ export class BrowserController {
    * 2026-10-15). Read-only, top document only (no frames). Success is
    * `{ html, width, height, url, title }`. */
   async capture(args?: unknown): Promise<BrowserCommandResult> {
-    return this.runExclusive(() => this.captureUnlocked(args));
+    return this.runScrubbed(() => this.captureUnlocked(args));
   }
 
   private async captureUnlocked(args: unknown): Promise<BrowserCommandResult> {
@@ -4790,7 +4933,7 @@ export class BrowserController {
    * becomes the *only* snapshotId perform() will accept until the next
    * snapshot() call. */
   async snapshot(): Promise<BrowserCommandResult> {
-    return this.runExclusive(() => this.snapshotUnlocked());
+    return this.runScrubbed(() => this.snapshotUnlocked());
   }
 
   private async snapshotUnlocked(): Promise<BrowserCommandResult> {
@@ -4985,7 +5128,7 @@ export class BrowserController {
    * An empty capture (`capture()` returning null) is an `{ error }`, not a
    * blank image. */
   async screenshot(args: unknown): Promise<BrowserCommandResult> {
-    return this.runExclusive(() => this.screenshotUnlocked(args));
+    return this.runScrubbed(() => this.screenshotUnlocked(args));
   }
 
   /** The page carries an emulation of the active fixture and can take a CDP screenshot. */
@@ -5266,7 +5409,7 @@ export class BrowserController {
    * always implements all four together, but the unit-test fakes and any
    * future embedder might not). */
   async tabs(args: unknown): Promise<BrowserCommandResult> {
-    return this.runExclusive(() => this.tabsUnlocked(args));
+    return this.runScrubbed(() => this.tabsUnlocked(args));
   }
 
   private async tabsUnlocked(args: unknown): Promise<BrowserCommandResult> {
@@ -5412,7 +5555,7 @@ export class BrowserController {
    * the staleness/cross-tab guard. CLICK reuses the same post-click settle
    * wait as browse_act's click (runClick above). */
   async perform(args: unknown): Promise<BrowserCommandResult> {
-    return this.runExclusive(async () => {
+    return this.runScrubbed(async () => {
       this.relocatedThisCommand = false;
       const result = this.withRelocated(await this.performUnlocked(args));
       // Wave 3 reliability, item 3: see act()'s identical call for why this
@@ -5432,7 +5575,7 @@ export class BrowserController {
    * adds the history of the run.
    */
   async assert(args: unknown): Promise<BrowserCommandResult> {
-    return this.runExclusive(() => this.assertUnlocked(args));
+    return this.runScrubbed(() => this.assertUnlocked(args));
   }
 
   private async assertUnlocked(args: unknown): Promise<BrowserCommandResult> {
@@ -5531,7 +5674,9 @@ export class BrowserController {
       // The two history checks: evaluated here on what this call drained (the agent layer adds the run history).
       const evaluated = evaluateQaChecks({ results, consoleErrors: diagnostics.consoleErrors, failedRequests: diagnostics.failedRequests }, checks);
       const finalResults = evaluated.ok ? evaluated.results : results;
-      const reproChecks = args.repro === true ? await this.captureAssertRepro(page, checks, snapshotId) : undefined;
+      const rawChecks = args.repro === true ? await this.captureAssertRepro(page, checks, snapshotId) : undefined;
+      // `__repro` is not scrubbed (host-only): a locator naming its element by a known value becomes a gap.
+      const reproChecks = rawChecks?.map((c) => (c && this.holdsSecret(c) ? { gap: "secret" } : c));
       return {
         ok: true,
         passed: finalResults.every((r) => r.passed),
@@ -6024,7 +6169,7 @@ export class BrowserController {
    */
   async requests(): Promise<{ requests: PageRequestEntry[]; dropped?: number }> {
     try {
-      return await withTimeout(this.drainAllRequests(), REQUESTS_DRAIN_TIMEOUT_MS, "requests timed out.");
+      return this.secrets.scrub(await withTimeout(this.drainAllRequests(), REQUESTS_DRAIN_TIMEOUT_MS, "requests timed out."));
     } catch {
       return { requests: [] };
     }
@@ -6210,6 +6355,12 @@ export class BrowserController {
     // through executeScriptInFrame, which never adds one). Relocation is
     // strictly within the same snapshot and tab — the controller-level
     // staleness check has already run by the time we get here.
+    if (script === "PASSWORD_MASK_JS" && scriptArgs.masked === true) {
+      // Like a mask that cannot be applied: a screenshot must not capture a field that may show a known value.
+      if ((await this.markSecretFields(page)) === "failed") return errorResult("the fields holding known secret values could not be marked");
+    } else if (script === "SNAPSHOT_JS" || script === "CAPTURE_JS" || script === "ASSERT_JS") {
+      await this.markSecretFields(page);
+    }
     let args = scriptArgs;
     if (
       typeof scriptArgs.snapshotId === "string" &&

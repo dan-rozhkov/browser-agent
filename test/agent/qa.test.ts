@@ -439,3 +439,27 @@ describe("buildBrowseAgentPrompt({ qa })", () => {
     expect(plain.endsWith(BROWSE_AGENT_CLOSING)).toBe(true);
   });
 });
+
+describe("createStepRecorder: typed text (known secret values)", () => {
+  it("redacts secret-looking fields, the controller's secret mark, failed types and pending acts", () => {
+    const rec = createStepRecorder();
+    rec.onToolCall(call("browse_act", { action: "type", target: "Password", text: "pw-111111" }))({ output: "{}" });
+    rec.onToolCall(call("browse_act", { action: "type", target: "Name", text: "tok-222222" }))({ output: JSON.stringify({ changed: true, __repro: { secret: true } }) });
+    rec.onToolCall(call("browse_act", { action: "type", target: "Name", text: "tok-333333" }))({ output: JSON.stringify({ error: "browse_act: bad" }) });
+    rec.onToolCall(call("browse_act", { actions: [{ action: "type", target: "Name", text: "kept-1" }, { action: "type", target: "Name", text: "tok-444444" }] }))({
+      output: JSON.stringify({ completed: 1, stoppedAt: 1, error: "boom", results: [{}, { error: "boom" }] }),
+    });
+    rec.onToolCall(call("browse_act", { action: "type", target: "Name", text: "shoes" }))({ output: JSON.stringify({ changed: true }) });
+    rec.onToolCall(call("browse_act", { action: "type", target: "Name", text: "tok-555555" }));
+    const steps = rec.steps();
+    expect(steps.map((s) => (s.args as any).text ?? (s.args as any).actions?.map((a: any) => a.text))).toEqual([
+      "[redacted]",
+      "[redacted]",
+      "[redacted]",
+      ["kept-1", "[redacted]"],
+      "shoes",
+      "[redacted]",
+    ]);
+    expect(JSON.stringify(steps)).not.toMatch(/pw-111111|tok-[2-5]/);
+  });
+});

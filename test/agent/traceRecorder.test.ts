@@ -562,3 +562,136 @@ describe("createBrowseTraceRecorder", () => {
     });
   });
 });
+
+describe("known secret values: a typed action whose capture is secret", () => {
+  const IMG2 = `data:image/jpeg;base64,${"QUJD".repeat(40)}`;
+  it("drops the text from the args, records fill with secret: true and takes no frame or DOM", async () => {
+    let shots = 0;
+    let doms = 0;
+    const r = createBrowseTraceRecorder({
+      goal: "g",
+      now: clock(),
+      repro: true,
+      capture: async () => (shots++, { imageData: IMG2 }),
+      captureDom: async () => (doms++, undefined),
+    });
+    const loc = { kind: "label", value: "Name" };
+    // "Name" is not a secret-looking target: only the capture says the text is secret.
+    await r.onToolCall({ toolName: "browse_act", input: { action: "type", target: "Name", text: "tok-123456" } })({
+      output: JSON.stringify({ changed: true, __repro: { locator: loc, secret: true } }),
+    });
+    expect(shots).toBe(0);
+    await r.onToolCall({
+      toolName: "browse_act",
+      input: { actions: [{ action: "click", target: "Name" }, { action: "type", target: "Name", text: "tok-654321" }] },
+    })({ output: JSON.stringify({ completed: 2, results: [{}, {}], __repro: { batch: [{ locator: loc }, { locator: loc, secret: true }] } }) });
+    expect(shots).toBe(0);
+    // A plain type into the same field keeps its text and gets its frame.
+    await r.onToolCall({ toolName: "browse_act", input: { action: "type", target: "Name", text: "visible" } })({
+      output: JSON.stringify({ changed: true, __repro: { locator: loc } }),
+    });
+    expect(shots).toBe(1);
+    const t = r.finish({ status: "done" });
+    expect(t.steps[0]!.args).toEqual({ action: "type", target: "Name", text: "[redacted]" });
+    expect((t.steps[1]!.args as any).actions[1].text).toBe("[redacted]");
+    expect((t.steps[1]!.args as any).actions[0]).toEqual({ action: "click", target: "Name" });
+    expect(t.steps[0]!.repro![0]).toMatchObject({ op: "fill", secret: true });
+    expect(t.steps[0]!.repro![0]).not.toHaveProperty("text");
+    expect(t.steps[1]!.repro![1]).toMatchObject({ op: "fill", secret: true });
+    expect((t.steps[2]!.args as any).text).toBe("visible");
+    const json = JSON.stringify(t);
+    expect(json).not.toContain("tok-123456");
+    expect(json).not.toContain("tok-654321");
+    expect(doms).toBe(0);
+  });
+});
+
+describe("known secret values: marker without repro, failed steps, pending steps, fixture setup", () => {
+  const IMG3 = `data:image/jpeg;base64,${"QUJD".repeat(40)}`;
+  it("repro off: the marker alone redacts the text and skips the frame", async () => {
+    let shots = 0;
+    const r = createBrowseTraceRecorder({ goal: "g", now: clock(), capture: async () => (shots++, { imageData: IMG3 }) });
+    await r.onToolCall({ toolName: "browse_act", input: { action: "type", target: "Name", text: "tok-123456" } })({
+      output: JSON.stringify({ changed: true, __repro: { secret: true } }),
+    });
+    expect(shots).toBe(0);
+    const t = r.finish({ status: "done" });
+    expect(t.steps[0]!.args).toEqual({ action: "type", target: "Name", text: "[redacted]" });
+    expect(t.steps[0]!.output).not.toContain("__repro");
+    expect(t.steps[0]!.repro).toBeUndefined();
+  });
+
+  it("a failed secret type (single, or the failed batch entry) keeps no text and gets no failure frame or DOM", async () => {
+    let shots = 0;
+    let doms = 0;
+    const r = createBrowseTraceRecorder({
+      goal: "g",
+      now: clock(),
+      repro: true,
+      capture: async () => (shots++, { imageData: IMG3 }),
+      captureDom: async () => (doms++, undefined),
+    });
+    await r.onToolCall({ toolName: "browse_act", input: { action: "type", target: "Name", text: "tok-111111" } })({
+      output: JSON.stringify({ error: "no such element", __repro: { secret: true } }),
+    });
+    await r.onToolCall({
+      toolName: "browse_act",
+      input: { actions: [{ action: "click", target: "A" }, { action: "type", target: "Name", text: "tok-222222" }] },
+    })({ output: JSON.stringify({ completed: 1, stoppedAt: 1, error: "boom", results: [{}, { error: "boom" }], __repro: { batch: [{ locator: { kind: "label", value: "A" } }, { secret: true }] } }) });
+    expect(shots).toBe(0);
+    expect(doms).toBe(0);
+    const t = r.finish({ status: "done" });
+    expect(t.steps.map((s) => s.ok)).toEqual([false, false]);
+    expect((t.steps[0]!.args as any).text).toBe("[redacted]");
+    expect((t.steps[1]!.args as any).actions[1].text).toBe("[redacted]");
+    const json = JSON.stringify(t);
+    expect(json).not.toContain("tok-111111");
+    expect(json).not.toContain("tok-222222");
+  });
+
+  it("a browse_act still pending at finish loses its typed text (fail closed)", () => {
+    const r = createBrowseTraceRecorder({ goal: "g", now: clock() });
+    r.onToolCall({ toolName: "browse_act", input: { action: "type", target: "Name", text: "pending-1" } });
+    r.onToolCall({ toolName: "browse_act", input: { actions: [{ action: "click", target: "A" }, { action: "type", target: "Name", text: "pending-2" }] } });
+    r.onToolCall({ toolName: "browse_read", input: { selector: "#keep" } });
+    const t = r.finish({ status: "aborted" });
+    expect((t.steps[0]!.args as any).text).toBe("[redacted]");
+    expect((t.steps[1]!.args as any).actions).toEqual([{ action: "click", target: "A" }, { action: "type", target: "Name", text: "[redacted]" }]);
+    expect(t.steps[2]!.args).toEqual({ selector: "#keep" });
+    expect(JSON.stringify(t)).not.toMatch(/pending-[12]/);
+  });
+
+  it("a fixture setup type step with secret: true keeps no text", () => {
+    const r = createBrowseTraceRecorder({ goal: "g", repro: true });
+    r.setRepro({ setup: { steps: [{ action: "type", selector: "#key", text: "tok-333333", secret: true }, { action: "type", selector: "#q", text: "shoes" }] } });
+    const t = r.finish({ status: "done" });
+    expect(t.repro!.setup!.steps).toEqual([
+      { action: "type", selector: "#key", secret: true },
+      { action: "type", selector: "#q", text: "shoes" },
+    ]);
+  });
+});
+
+describe("known secret values: typed text without a controller result (fail closed)", () => {
+  it("drops the text of types that never ran; a successful unmarked type keeps it", async () => {
+    let shots = 0;
+    const r = createBrowseTraceRecorder({ goal: "g", now: clock(), capture: async () => (shots++, { imageData: `data:image/jpeg;base64,${"QUJD".repeat(40)}` }) });
+    // A single type refused before browser.act (execute.ts argument check, or a locate failure).
+    await r.onToolCall({ toolName: "browse_act", input: { action: "type", target: "Name", text: "never-ran-1" } })({ output: JSON.stringify({ error: "No element matched" }) });
+    // A thrown call: no output at all.
+    await r.onToolCall({ toolName: "browse_act", input: { action: "type", target: "Name", text: "never-ran-2" } })({ error: new Error("bridge down") });
+    // A batch refused before it started, and a batch that stopped: entries at and after the stop.
+    await r.onToolCall({ toolName: "browse_act", input: { actions: [{ action: "type", target: "Name", text: "never-ran-3" }] } })({ output: JSON.stringify({ error: "browse_act: batch refused" }) });
+    await r.onToolCall({
+      toolName: "browse_act",
+      input: { actions: [{ action: "type", target: "Name", text: "ran-ok" }, { action: "click", target: "Go" }, { action: "type", target: "Name", text: "never-ran-4" }] },
+    })({ output: JSON.stringify({ completed: 1, stoppedAt: 1, error: "boom", results: [{}, { error: "boom" }] }) });
+    await r.onToolCall({ toolName: "browse_act", input: { action: "type", target: "Name", text: "visible" } })({ output: JSON.stringify({ changed: true }) });
+    const t = r.finish({ status: "done" });
+    const texts = t.steps.map((s) => (s.args as any).text ?? (s.args as any).actions?.map((a: any) => a.text ?? null));
+    expect(texts).toEqual(["[redacted]", "[redacted]", ["[redacted]"], ["ran-ok", null, "[redacted]"], "visible"]);
+    expect(JSON.stringify(t)).not.toContain("never-ran");
+    // Fail-closed redaction alone is not a secret: the failure frame rule is unchanged (the visible type got its frame).
+    expect(shots).toBeGreaterThan(0);
+  });
+});

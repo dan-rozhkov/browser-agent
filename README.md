@@ -139,6 +139,8 @@ class BrowserController {
   screenshot(args: unknown): Promise<BrowserCommandResult>;
   tabs(args: unknown): Promise<BrowserCommandResult>;
   capture(args?: unknown): Promise<BrowserCommandResult>; // { html, width, height, url, title } of the page or one snapshot element
+  addSecretValues(values: string[], opts?: { origin?: string }): void; // known secrets (e.g. a saved-login password)
+  clearSecretValues(): void;
 }
 type BrowserCommandResult = Record<string, unknown>;
 decideBrowserNavigation(targetUrl: string): "allow" | "deny";
@@ -149,6 +151,35 @@ Also exported: `BrowserTarget`, `BrowserPageHandle`, key helpers
 page scripts and timing constants (`BROWSER_COMMAND_TIMEOUT_MS`,
 `MAX_SNAPSHOT_ELEMENTS`, ...). Commands never throw for a page failure; they
 resolve `{ error }`.
+
+Known secret values: `addSecretValues` takes real secrets the host knows (values
+under 4 chars are ignored; they are never logged, returned or put into an
+error). Every string a command returns (snapshot, read, act, errors, console and
+network entries, title, url, `requests()`, thrown errors with their `cause`) has
+each value replaced by `[secret]`, also in its HTML-escaped, URL-encoded (`%20`
+and `+`) and JSON-escaped forms; overlapping matches become one placeholder, and
+the start of a value (4+ chars) right before a cut mark (`...` or `…`) is masked
+too. Left as they are: base64 image data URLs, the top-level ids a caller sends
+back (`snapshotId`, `tabId`, `token`, `fixtureToken`), the host-only `__repro`
+capture (a repro locator that holds a known value becomes a `secret` gap
+instead), and `captureFixture` / the checkpoint fixture (host use). With
+`origin` (`scheme://host[:port]`), before a snapshot, a screenshot, a capture and
+an assert on a top document of exactly that origin, the values go to a script in
+an ISOLATED world (`BrowserPageHandle.executeJavaScriptIsolated`). It tags the
+input/textarea fields (shadow roots included, iframes not) whose value contains
+one, and the page's main world gets only a nonce to hide those fields like
+password fields. If that mark cannot finish (no isolated world, a timeout, an
+error), a screenshot is refused like one whose password mask fails; text output
+goes on (it is scrubbed). The screenshot mask covers input/textarea fields only:
+a value shown as plain page text is visible in a screenshot. Values of another
+origin are never sent to a page. A `type` act whose text contains a known value,
+or whose field is secret (password-like or marked, autocomplete `one-time-code`
+/ `cc-number` / `cc-csc` / `cc-exp`), answers `__repro: { secret: true }` with
+or without `repro`, also when it fails. The trace recorder and the QA step trail
+then keep no text (and the trace takes no frame or DOM for that step); a typed
+action with no controller result (refused before it ran, after a batch stop,
+still pending) loses its text too. The checkpoint journal flags such a step
+`secret: true`. Call `clearSecretValues()` when the session ends.
 
 ### policy
 

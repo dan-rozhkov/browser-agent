@@ -465,3 +465,19 @@ describe("repro fixes", () => {
     });
   });
 });
+
+describe("known secret values in the batch executor", () => {
+  it("without repro, a secret entry's capture travels in __repro.batch; a failed secret entry adds { secret: true }", async () => {
+    const ok = makeBridge({ act: [{ changed: false }, { changed: false, __repro: { secret: true } }] });
+    const out = JSON.parse(await executeBrowseTool(ok.browser, "browse_act", { actions: [{ action: "click", target: "a" }, { action: "type", target: "k", text: "tok-1" }] }));
+    expect(out.__repro).toEqual({ batch: [null, { secret: true }] });
+    const bad = makeBridge({ act: [{ changed: false }, { error: "boom", __repro: { secret: true } }] });
+    const out2 = JSON.parse(await executeBrowseTool(bad.browser, "browse_act", { actions: [{ action: "click", target: "a" }, { action: "type", target: "k", text: "tok-1" }] }));
+    expect(out2.completed).toBe(1);
+    expect(out2.__repro).toEqual({ batch: [null, { secret: true }] });
+    expect(JSON.stringify(out2.results)).not.toContain("__repro");
+    // Nothing secret, no repro: no __repro at all.
+    const plain = makeBridge({ act: [{ changed: false }, { error: "boom", __repro: { gap: "x" } }] });
+    expect(JSON.parse(await executeBrowseTool(plain.browser, "browse_act", { actions: [{ action: "click", target: "a" }, { action: "click", target: "b" }] }))).not.toHaveProperty("__repro");
+  });
+});

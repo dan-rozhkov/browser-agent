@@ -411,8 +411,9 @@ describe("runBrowseAgent: trace", () => {
     // The trace's own steps hold the redacted args.
     expect(t.steps[1]!.args).toEqual({ action: "type", text: "[redacted]" });
     expect(t.steps[2]!.args).toEqual({ action: "type", target: "#password", text: "[redacted]" });
-    // The host's own result is unchanged: it still has the QA steps as the model-side recorder saw them.
-    expect(JSON.stringify(r.qa)).toContain(SECRET);
+    // The host's own QA steps drop the typed text of a secret field too (known secret values spec, review round 2).
+    expect(JSON.stringify(r.qa)).not.toContain(SECRET);
+    expect(r.qa!.steps[1]!.args).toEqual({ action: "type", text: "[redacted]" });
   });
 
   it("a console error thrown while browse_open loads the page is attributed to the open step", async () => {

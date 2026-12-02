@@ -80,6 +80,9 @@ export interface ExecuteBrowseToolOptions {
    * (top level of the JSON) for the trace recorder; the session strips it before the model sees it.
    * A batch output carries `__repro: { batch: (ReproCapture | null)[] }`: one entry per COMPLETED action, in order
    * (`null` when the action gave no capture). The per-entry `__repro` is removed from `results`.
+   * Known secret values: a `type` the controller marks secret answers `__repro: { secret: true }` even without this
+   * option and when it fails; the batch output then carries `__repro.batch` too, with `{ secret: true }` at the index of
+   * a failed secret entry (after the completed ones).
    */
   repro?: boolean;
   /** Runs after `browse_screenshot` when the input has `placeOnCanvas: true`. */
@@ -375,6 +378,8 @@ export async function runActionsBatch(
   const deadline = clock() + BATCH_DEADLINE_MS;
   const results: unknown[] = [];
   const reproBatch: (ReproCapture | null)[] = [];
+  // Known secret values spec: a typed entry the controller marked secret. Its capture travels even without `repro`.
+  let anySecret = false;
   let completed = 0;
   let stoppedAt: number | undefined;
   let batchError: string | undefined;
@@ -401,13 +406,17 @@ export async function runActionsBatch(
     const capture = parsed[REPRO_KEY];
     delete parsed[REPRO_KEY];
     results.push(parsed);
+    const cap = capture && typeof capture === "object" && !Array.isArray(capture) ? (capture as ReproCapture) : null;
+    if (cap?.secret === true) anySecret = true;
     const entryError = resultError(parsed);
     if (entryError) {
+      // The failed entry's capture is kept (at index `stoppedAt`) only to carry `secret`.
+      if (cap?.secret === true) reproBatch.push({ secret: true });
       batchError = entryError;
       stoppedAt = i;
       break;
     }
-    reproBatch.push(capture && typeof capture === "object" && !Array.isArray(capture) ? (capture as ReproCapture) : null);
+    reproBatch.push(cap);
     completed++;
   }
 
@@ -416,7 +425,7 @@ export async function runActionsBatch(
     completed,
     ...(stoppedAt != null ? { stoppedAt } : {}),
     ...(batchError ? { error: batchError } : {}),
-    ...(opts.repro ? { [REPRO_KEY]: { batch: reproBatch } } : {}),
+    ...(opts.repro || anySecret ? { [REPRO_KEY]: { batch: reproBatch } } : {}),
   };
   return JSON.stringify(clock() >= deadline ? out : await attachSnapshot(browser, out));
 }

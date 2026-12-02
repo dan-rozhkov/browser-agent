@@ -144,6 +144,7 @@ function step(value: unknown, path: string): FixtureStep {
         action,
         selector: string(obj.selector, `${path}.selector`),
         text: string(obj.text, `${path}.text`, { allowEmpty: true }),
+        ...(obj.secret === true ? { secret: true as const } : {}),
       };
     case "select":
       return { action, selector: string(obj.selector, `${path}.selector`), value: string(obj.value, `${path}.value`, { allowEmpty: true }) };
