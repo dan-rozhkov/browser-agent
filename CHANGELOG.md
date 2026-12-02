@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.12](https://github.com/dan-rozhkov/browser-agent/compare/v0.4.11...v0.4.12) (2026-12-02)
+
+
+### Features
+
+* **controller:** hide known secret values the host registers ([c39cbb3](https://github.com/dan-rozhkov/browser-agent/commit/c39cbb3816a1f45b18d2447942d4ee98bfa9c7d7))
+
 ## [0.4.11](https://github.com/dan-rozhkov/browser-agent/compare/v0.4.10...v0.4.11) (2026-11-24)
 
 
