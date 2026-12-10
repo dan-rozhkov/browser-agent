@@ -15,7 +15,7 @@ TYPESAFE_API_KEY=... OPENROUTER_API_KEY=... \
 | `TYPESAFE_API_KEY` | required, System One, unless `TYPESAFE_MODEL` is an `openai/...` id (then `OPENROUTER_API_KEY` is enough) |
 | `OPENROUTER_API_KEY` | required, text models (and Luna decisions) |
 | `TYPESAFE_MODEL` | decision model, default `jev-latest` |
-| `STRUCTURED_MODEL`, `CASCADE_MODEL` | OpenRouter ids, default `google/gemini-2.5-flash` |
+| `STRUCTURED_MODEL`, `CASCADE_MODEL` | OpenRouter ids, default `google/gemini-3.5-flash-lite` |
 | `CDP_URL` | attach to a running browser instead of launching one (counts as a remote browser: `cloud: true`, longer deadlines) |
 | `HEADLESS=0` | show the launched browser |
 

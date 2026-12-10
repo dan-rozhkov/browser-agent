@@ -73,8 +73,8 @@ async function main(): Promise<void> {
   const policy = {
     decisions,
     models: {
-      structured: openRouterTextModel(openRouterKey, process.env.STRUCTURED_MODEL ?? "google/gemini-2.5-flash"),
-      cascade: openRouterTextModel(openRouterKey, process.env.CASCADE_MODEL ?? "google/gemini-2.5-flash"),
+      structured: openRouterTextModel(openRouterKey, process.env.STRUCTURED_MODEL ?? "google/gemini-3.5-flash-lite"),
+      cascade: openRouterTextModel(openRouterKey, process.env.CASCADE_MODEL ?? "google/gemini-3.5-flash-lite"),
     },
     ...(decisionModel ? { decisionModel } : {}),
   };
