@@ -891,7 +891,10 @@ OPENROUTER_API_KEY=... APP_URL=http://localhost:5173 \
   `BROWSER_AGENT_MODEL` (default `deepseek/deepseek-v4.1-flash`, reasoning off on OpenRouter),
   `BROWSER_AGENT_JUDGE_MODEL` (optional). The key is never printed.
 
-Output in `--out` (default `.browser-agent/results/explore`; files of an earlier run there are replaced):
+Output in `--out` (default `.browser-agent/results/explore`). A new run removes only what an earlier run of
+this tool wrote there: `report.json`, `report.md` and the scenario folders that `report.json` lists. Other
+files stay. A folder whose `report.json` or `report.md` is not this tool's is refused (exit 2, nothing written).
+`user:pass@` and secret-named query params of the app URL are redacted in the report.
 
 ```
 report.json   status, exitCode, diff files, plan, summary, scenarios[] with outcome, verdict reason,
@@ -902,10 +905,12 @@ report.md     a table, then each scenario (failed first): goal, expected checks,
 01-<slug>/trace.json             the run trace; frames in 01-<slug>/frames/
 ```
 
-Exit codes: `0` ran and no scenario failed (or skipped); `1` at least one scenario failed (a finding);
-`2` could not run: no model key, no URL, a git error, Chromium did not launch, the planner failed, or
-every scenario ended in an error. The message goes to stderr. The last line on stdout is the path of
-`report.md`. A scenario that ended `inconclusive` or `error` does not fail the run, but `report.md` says so.
+Exit codes: `0` ran, no scenario failed and at least one passed (or skipped); `1` at least one scenario
+failed (a finding); `2` could not run or proved nothing: no model key, no URL, a git error, Chromium did
+not launch, the planner failed or wrote no scenario for a user-visible change, the run was stopped
+(SIGINT/SIGTERM, the `signal`), or no scenario passed or failed (all `inconclusive` or `error`). The
+message goes to stderr. The last line on stdout is the path of `report.md`. When some scenarios passed,
+one that ended `inconclusive` or `error` does not fail the run, but `report.md` says so.
 
 The same from code:
 
@@ -1195,7 +1200,8 @@ Environment:
 One server process has one browser, one context and one current page. Chromium starts on
 the first browser tool call and closes when stdin ends or on SIGTERM/SIGINT. Tool calls
 run one at a time. stdout carries only JSON-RPC; logs go to stderr and never print env
-values.
+values. Tool results never carry the `user:pass@` of a URL (Chromium keeps the credentials
+of `APP_URL` in the page URL; the server removes them from every text part).
 
 Tools:
 
@@ -1209,8 +1215,8 @@ Tools:
 | `browse_tabs` | `action`, `tabId?`, `url?` | List, switch, close and open tabs. |
 | `browse_find_images` | `minWidth?`, `minHeight?`, `limit?` | Images on the page. |
 | `browse_assert` | `checks` (1 to 10 `QaCheck`s) | The deterministic checks of `qa_assert` (QA mode): `{ passed, results }`, one result per check. `no_console_errors` / `no_failed_requests` count everything since the browser started. |
-| `save_screenshot` | `path` (`.png`), `fullPage?` | Writes a PNG of the current page; `path` is relative to the server's working directory and must stay inside it (no `..`, no absolute path elsewhere, no symlink out). Returns the path. |
-| `start_recording` | `path` (`.webm`) | Moves the browser to a new context with `recordVideo` (same cookies, storage and URL; in-page state such as an open dialog is lost). Same path rules. |
+| `save_screenshot` | `path` (`.png`), `fullPage?` | Writes a PNG of the current page; `path` is relative to the server's working directory and must stay inside it (no `..`, no absolute path elsewhere, no symlinked folder out, and `path` itself must not be a symlink). Returns the path. |
+| `start_recording` | `path` (`.webm`) | Moves the browser to a new context with `recordVideo` (same cookies, storage and URL; in-page state such as an open dialog is lost). Same path rules; `stop_recording` checks again that `path` is not a symlink. |
 | `stop_recording` | none | Closes the recording context, writes the video, and moves back to a context without video on the same URL. Only the first tab of the recording is in the video. |
 
 The seven browse tools run through `executeBrowseTool` over

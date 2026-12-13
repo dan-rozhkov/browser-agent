@@ -38,7 +38,7 @@ export interface ExploreReport {
   format: typeof EXPLORE_REPORT_FORMAT;
   version: typeof EXPLORE_REPORT_VERSION;
   status: ExploreStatus;
-  /** 0 ran without a failed scenario (or skipped), 1 a scenario failed, 2 could not run. */
+  /** 0 ran, no scenario failed and one passed (or skipped); 1 a scenario failed; 2 could not run, was stopped, or proved nothing. */
   exitCode: 0 | 1 | 2;
   changedSince: string;
   url?: string;
@@ -159,7 +159,7 @@ export function renderMarkdown(report: ExploreReport): string {
   } else if (report.status === "error" && s.total === 0) {
     lines.push(`**Result: could not run.** ${report.message ?? ""}`.trim());
   } else {
-    const verdict = report.status === "failed" ? "FAILED: at least one scenario found a defect" : report.status === "error" ? "could not run the scenarios" : "passed: no scenario failed";
+    const verdict = report.status === "failed" ? "FAILED: at least one scenario found a defect" : report.status === "error" ? "ERROR: no usable result, nothing was proven" : "passed: no scenario failed";
     lines.push(`**Result: ${verdict}.** ${s.total} scenarios: ${s.passed} passed, ${s.failed} failed, ${s.inconclusive} inconclusive, ${s.error} error.`);
     if (report.message) lines.push("", report.message);
   }

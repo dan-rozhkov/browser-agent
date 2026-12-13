@@ -101,6 +101,21 @@ describe.skipIf(!executablePath)("MCP server in a real Chromium", () => {
     }
   });
 
+  it("refuses to save a recording through a symlink made at its path after start_recording", async () => {
+    const outside = await mkdtemp(join(tmpdir(), "mcp-outside-"));
+    try {
+      const started = await client.call("start_recording", { path: "evidence/swapped.webm" });
+      expect(started.isError).toBeUndefined();
+      await symlink(join(outside, "victim.webm"), join(cwd, "evidence", "swapped.webm"));
+      const stopped = await client.call("stop_recording", {});
+      expect(stopped.isError).toBe(true);
+      expect(stopped.content[0].text).toMatch(/symlink/);
+      await expect(stat(join(outside, "victim.webm"))).rejects.toThrow();
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
   it("opens a relative url on APP_URL", async () => {
     const out = textJson(await client.call("browse_open", { url: "/about" }));
     expect(out.url).toBe(`${appUrl}/about`);
@@ -121,5 +136,41 @@ describe.skipIf(!executablePath)("MCP server in a real Chromium", () => {
     // The browser still works after the swap.
     const read = textJson(await client.call("browse_read", {}));
     expect(JSON.stringify(read)).toContain("Counter");
+  });
+}, 60_000);
+
+describe.skipIf(!executablePath)("MCP server with credentials in APP_URL", () => {
+  let http: Server;
+  let appUrl: string;
+  let cwd: string;
+  let client: TestClient;
+
+  beforeAll(async () => {
+    http = createServer((_req, res) => {
+      res.setHeader("content-type", "text/html; charset=utf-8");
+      res.end(PAGE);
+    });
+    await new Promise<void>((r) => http.listen(0, "127.0.0.1", r));
+    appUrl = `http://admin:s3cret@127.0.0.1:${(http.address() as AddressInfo).port}/`;
+    cwd = await mkdtemp(join(tmpdir(), "mcp-creds-"));
+    client = startClient({ cwd, appUrl, launchOptions: { executablePath: executablePath! } });
+    await client.request("initialize", { protocolVersion: "2025-06-18" });
+  });
+
+  afterAll(async () => {
+    await client?.end();
+    await new Promise((r) => http?.close(r));
+    if (cwd) await rm(cwd, { recursive: true, force: true });
+  });
+
+  it("never echoes the password of APP_URL in a tool result", async () => {
+    const open = await client.call("browse_open", {});
+    expect(open.isError).toBeUndefined();
+    await client.call("browse_open", { url: "/about" });
+    await client.call("save_screenshot", { path: "evidence/a.png" });
+    await client.call("start_recording", { path: "evidence/a.webm" });
+    await client.call("stop_recording", {});
+    await client.call("browse_tabs", { action: "list" });
+    expect(client.lines.join("\n")).not.toContain("s3cret");
   });
 }, 60_000);

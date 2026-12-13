@@ -1,11 +1,11 @@
 // runExplore: diff -> plan -> one QA run per scenario in a real browser -> report files.
-import { mkdir, readdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { LanguageModel } from "ai";
 import type { Browser } from "playwright-core";
 import { runBrowseAgent } from "../agent/aiSdk.js";
 import { QA_JUDGE_CONTEXT_MAX_CHARS } from "../agent/qaJudge.js";
-import { splitTraceAssets, type BrowseTrace } from "../shared/trace.js";
+import { redactUrlSecrets, splitTraceAssets, type BrowseTrace } from "../shared/trace.js";
 import type { QaOutcome } from "../shared/qaTypes.js";
 import { filterDiff, readGitDiff, type FilteredDiff } from "./diff.js";
 import { modelFromEnv } from "./env.js";
@@ -63,7 +63,10 @@ export interface ExploreOptions {
 }
 
 export interface ExploreResult {
-  /** 0 ran and no scenario failed (or skipped), 1 at least one scenario failed, 2 could not run. */
+  /**
+   * 0 ran, no scenario failed and at least one passed (or skipped); 1 at least one scenario failed;
+   * 2 could not run, was stopped by the signal, or no scenario passed or failed (nothing was proven).
+   */
   exitCode: 0 | 1 | 2;
   report: ExploreReport;
   outDir: string;
@@ -107,10 +110,50 @@ function imageExt(mediaType: string): string {
   return t.includes("png") ? "png" : t.includes("webp") ? "webp" : "jpg";
 }
 
-/** Removes the files of an earlier run (report files and `<nn>-*` folders); other files stay. */
+/** A scenario folder name as `runExplore` makes it: `<nn>-<slug>`. Nothing else is ever deleted as one. */
+const SCENARIO_DIR = /^\d{2,}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** Text of the report with each URL's `user:pass@` and secret-named params redacted. */
+function scrubUrls(text: string): string {
+  return text.replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>`]+/gi, (u) => redactUrlSecrets(u));
+}
+
+/**
+ * Prepares `outDir` for a run and removes the files of an earlier run of this tool there: only when
+ * `report.json` is this tool's report (its `format`), and then only `report.json`, `report.md` and the
+ * scenario folders that report lists (real directories, not symlinks). Other files are never touched.
+ * Throws `CannotRun` when the folder holds a `report.json` or `report.md` that is not this tool's, so a
+ * run never overwrites a user's file.
+ */
 async function clearOut(outDir: string): Promise<void> {
-  const entries = await readdir(outDir).catch(() => [] as string[]);
-  await Promise.all(entries.filter((e) => /^report\.(json|md)$/.test(e) || /^\d{2,}-/.test(e)).map((e) => rm(join(outDir, e), { recursive: true, force: true })));
+  const jsonPath = join(outDir, "report.json");
+  const mdPath = join(outDir, "report.md");
+  const exists = async (p: string) => (await lstat(p).catch(() => null)) !== null;
+  let previous: unknown;
+  if (await exists(jsonPath)) {
+    try {
+      previous = JSON.parse(await readFile(jsonPath, "utf8"));
+    } catch {
+      previous = undefined;
+    }
+    if (!previous || typeof previous !== "object" || (previous as { format?: unknown }).format !== EXPLORE_REPORT_FORMAT) {
+      throw new CannotRun(`${jsonPath} is not a report of browser-agent-explore: choose another --out folder (nothing was changed)`);
+    }
+  } else if (await exists(mdPath)) {
+    throw new CannotRun(`${mdPath} exists without a report.json of browser-agent-explore: choose another --out folder (nothing was changed)`);
+  }
+  if (!previous) return;
+  const scenarios = (previous as { scenarios?: unknown }).scenarios;
+  const dirs = Array.isArray(scenarios)
+    ? scenarios.map((sc) => (sc && typeof sc === "object" ? (sc as { files?: { dir?: unknown } }).files?.dir : undefined)).filter((d): d is string => typeof d === "string" && SCENARIO_DIR.test(d))
+    : [];
+  for (const d of new Set(dirs)) {
+    const p = join(outDir, d);
+    const st = await lstat(p).catch(() => null);
+    if (st?.isDirectory()) await rm(p, { recursive: true, force: true });
+  }
+  await rm(mdPath, { force: true });
+  await rm(jsonPath, { force: true });
 }
 
 async function writeTrace(dir: string, trace: BrowseTrace): Promise<void> {
@@ -150,11 +193,14 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreResult> {
     scenarios: [],
   };
 
+  // Set once `outDir` is known to hold no file of someone else: only then are the report files written.
+  let outReady = false;
   try {
     if (!Number.isInteger(max) || max < 1) throw new CannotRun(`max must be an integer of at least 1 (got ${max})`);
     if (!Number.isInteger(concurrency) || concurrency < 1) throw new CannotRun(`concurrency must be an integer of at least 1 (got ${concurrency})`);
     await mkdir(outDir, { recursive: true });
     await clearOut(outDir);
+    outReady = true;
 
     // 1. The diff.
     let diff: FilteredDiff;
@@ -204,9 +250,9 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreResult> {
       const parsed = new URL(url);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("not http(s)");
     } catch {
-      throw new CannotRun(`invalid app URL "${url}"`);
+      throw new CannotRun(`invalid app URL "${redactUrlSecrets(url)}"`);
     }
-    report.url = url;
+    report.url = redactUrlSecrets(url);
 
     // 4. The plan.
     log(`explore: planning scenarios with ${modelId ?? "the model"}`);
@@ -225,12 +271,16 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreResult> {
       throw new CannotRun(`planner: ${errorText(e)}`);
     }
     report.plan = { userVisible: plan.userVisible, reason: plan.reason };
-    if (!plan.userVisible || plan.scenarios.length === 0) {
+    if (!plan.userVisible) {
       report.status = "skipped";
       report.exitCode = 0;
-      report.message = plan.userVisible ? `The planner wrote no scenario. ${plan.reason}` : plan.reason;
+      report.message = plan.reason;
       log(`explore: skipped: no user-visible change. ${plan.reason}`);
       return await finish(report, outDir);
+    }
+    if (plan.scenarios.length === 0) {
+      // The planner saw a user-visible change and wrote nothing to test it: nothing was proven.
+      throw new CannotRun(`the planner says the change is user-visible but wrote no scenario: nothing was tested. ${plan.reason}`);
     }
     log(`explore: ${plan.scenarios.length} scenarios`);
 
@@ -272,13 +322,23 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreResult> {
 
     report.summary = summarize(report.scenarios);
     const s = report.summary;
-    if (s.failed > 0) {
+    const aborted = opts.signal?.aborted === true || report.scenarios.some((sc) => sc.outcome === "aborted");
+    if (aborted) {
+      // A stopped run is not a result: a scenario that did not finish could have failed.
+      report.status = "error";
+      report.exitCode = 2;
+      report.message = `The run was stopped (interrupted or aborted) before every scenario finished: the result is incomplete.${s.failed > 0 ? ` ${s.failed} scenario(s) failed before the stop: read them.` : ""}`;
+    } else if (s.failed > 0) {
       report.status = "failed";
       report.exitCode = 1;
     } else if (s.error === s.total) {
       report.status = "error";
       report.exitCode = 2;
       report.message = "Every scenario ended in an error: nothing was tested. See the errors below.";
+    } else if (s.passed === 0) {
+      report.status = "error";
+      report.exitCode = 2;
+      report.message = `No scenario passed or failed (${s.inconclusive} inconclusive, ${s.error} error): nothing was proven. See the scenarios below.`;
     } else {
       report.status = "passed";
       report.exitCode = 0;
@@ -289,6 +349,11 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreResult> {
     report.status = "error";
     report.exitCode = 2;
     report.message = e instanceof CannotRun ? e.message : `unexpected error: ${errorText(e)}`;
+    if (!outReady) {
+      report.endedAt = new Date().toISOString();
+      const r = ordered(report);
+      return { exitCode: r.exitCode, report: r, outDir, writeError: `not written: ${r.message}` };
+    }
     return await finish(report, outDir);
   }
 }
@@ -328,7 +393,10 @@ async function runScenario(run: ScenarioRun): Promise<ExploreScenarioReport> {
   let trace: BrowseTrace | undefined;
   let opened: Awaited<ReturnType<ScenarioRun["open"]>> | undefined;
   try {
-    await mkdir(dir, { recursive: true });
+    // Not recursive: a folder of the same name that an earlier run of this tool did not make is not reused.
+    await mkdir(dir).catch((e: NodeJS.ErrnoException) => {
+      throw e.code === "EEXIST" ? new Error(`${dir} already exists and no earlier report.json of this tool lists it: it was left alone`) : e;
+    });
     opened = await run.open();
     const result = await runBrowseAgent(scenarioGoal(sc), {
       model: run.model,
@@ -383,7 +451,7 @@ async function runScenario(run: ScenarioRun): Promise<ExploreScenarioReport> {
   } catch (e) {
     entry.error = [entry.error, `could not write the scenario files: ${errorText(e)}`].filter(Boolean).join("; ");
   }
-  run.log(`explore: ${entry.outcome.padEnd(12)} ${id}  ${(entry.reason ?? entry.error ?? "").slice(0, 160)}`);
+  run.log(`explore: ${entry.outcome.padEnd(12)} ${id}  ${scrubUrls(entry.reason ?? entry.error ?? "").slice(0, 160)}`);
   return entry;
 }
 
@@ -394,9 +462,9 @@ function ordered(r: ExploreReport): ExploreReport {
     version: r.version,
     status: r.status,
     exitCode: r.exitCode,
-    ...(r.message !== undefined ? { message: r.message } : {}),
+    ...(r.message !== undefined ? { message: scrubUrls(r.message) } : {}),
     changedSince: r.changedSince,
-    ...(r.url !== undefined ? { url: r.url } : {}),
+    ...(r.url !== undefined ? { url: redactUrlSecrets(r.url) } : {}),
     ...(r.model !== undefined ? { model: r.model } : {}),
     ...(r.judgeModel !== undefined ? { judgeModel: r.judgeModel } : {}),
     startedAt: r.startedAt,
@@ -412,13 +480,13 @@ function ordered(r: ExploreReport): ExploreReport {
       outcome: sc.outcome,
       ...(sc.status !== undefined ? { status: sc.status } : {}),
       ...(sc.verdict !== undefined ? { verdict: sc.verdict } : {}),
-      ...(sc.reason !== undefined ? { reason: sc.reason } : {}),
+      ...(sc.reason !== undefined ? { reason: scrubUrls(sc.reason) } : {}),
       ...(sc.judge !== undefined ? { judge: sc.judge } : {}),
-      ...(sc.error !== undefined ? { error: sc.error } : {}),
+      ...(sc.error !== undefined ? { error: scrubUrls(sc.error) } : {}),
       consoleErrors: sc.consoleErrors,
       failedRequests: sc.failedRequests,
       steps: sc.steps,
-      repro: sc.repro,
+      repro: sc.repro.map(scrubUrls),
       durationMs: sc.durationMs,
       files: sc.files,
     })),

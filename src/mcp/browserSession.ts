@@ -1,7 +1,7 @@
 // One browser session per MCP server process: a headless Chromium launched on the first
 // browser tool call, one context, one controller. A recording swaps the context for one
 // with `recordVideo` (cookies, storage and the URL carry over) and back again.
-import { mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, BrowserContext, LaunchOptions, Page } from "playwright-core";
@@ -31,6 +31,12 @@ interface Recording {
   path: string;
   dir: string;
   page: Page;
+}
+
+/** `video.saveAs(path)`, refused when `path` has become a symlink since `start_recording` checked it. */
+async function saveVideo(video: { saveAs(path: string): Promise<void> }, path: string): Promise<void> {
+  if ((await lstat(path).catch(() => null))?.isSymbolicLink()) throw new Error("The recording path is now a symlink; the video was not written.");
+  await video.saveAs(path);
 }
 
 function isPlaywrightPage(value: unknown): value is Page {
@@ -151,7 +157,7 @@ export class BrowserSession {
       // The swap closes the recording context, which finishes the video file.
       const page = await this.swapContext(undefined);
       if (!video) throw new Error("The browser made no video.");
-      await video.saveAs(rec.path);
+      await saveVideo(video, rec.path);
       return { path: rec.path, url: page.url() };
     } finally {
       await rm(rec.dir, { recursive: true, force: true }).catch(() => undefined);
@@ -170,7 +176,7 @@ export class BrowserSession {
     if (rec) {
       const video = rec.page.video();
       await live.context.close().catch(() => undefined);
-      if (video) await video.saveAs(rec.path).catch(() => undefined);
+      if (video) await saveVideo(video, rec.path).catch(() => undefined);
       await rm(rec.dir, { recursive: true, force: true }).catch(() => undefined);
     }
     await live.browser.close().catch(() => undefined);

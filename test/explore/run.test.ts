@@ -1,7 +1,7 @@
 // runExplore end to end: a temp git repo, a tiny local HTTP page, a real headless Chromium, scripted models.
 // The browser part is skipped when Chromium is not installed (npx playwright install chromium).
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
@@ -140,6 +140,86 @@ describe("runExplore: could not run (exit 2)", () => {
   });
 });
 
+describe("runExplore: secrets in the app URL", () => {
+  it("never writes the user:pass of APP_URL to report.json or report.md", async () => {
+    const { dir, base } = repo();
+    const model = scriptedModel({ userVisible: false, reason: "Only internals changed.", scenarios: [] });
+    const r = await runExplore({ changedSince: base, cwd: dir, env: { APP_URL: "http://admin:s3cret@127.0.0.1:9/app?token=abc123" }, model });
+    expect(r.report.status).toBe("skipped");
+    expect(r.report.url).toBe("http://127.0.0.1:9/app?token=[redacted]");
+    for (const file of [r.jsonPath!, r.reportPath!]) {
+      const body = readFileSync(file, "utf8");
+      expect(body).not.toContain("s3cret");
+      expect(body).not.toContain("abc123");
+    }
+  });
+
+  it("redacts the URL in the invalid-URL error", async () => {
+    const { dir, base } = repo();
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model: scriptedModel(), url: "ftp://admin:s3cret@host/" });
+    expect(r.exitCode).toBe(2);
+    expect(r.report.message).toMatch(/invalid app URL/);
+    expect(r.report.message).not.toContain("s3cret");
+    expect(readFileSync(r.jsonPath!, "utf8")).not.toContain("s3cret");
+  });
+});
+
+describe("runExplore: the --out folder", () => {
+  const skippedModel = () => scriptedModel({ userVisible: false, reason: "Only docs.", scenarios: [] });
+
+  it("never deletes files or folders this tool did not make, even when named like a scenario", async () => {
+    const { dir, base } = repo();
+    const out = join(dir, "evidence");
+    mkdirSync(join(out, "01-user-folder"), { recursive: true });
+    writeFileSync(join(out, "01-user-folder", "keep.txt"), "mine\n");
+    writeFileSync(join(out, "2024-notes.txt"), "mine\n");
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model: skippedModel(), url: "http://127.0.0.1:9", out: "evidence" });
+    expect(r.report.status).toBe("skipped");
+    expect(readFileSync(join(out, "2024-notes.txt"), "utf8")).toBe("mine\n");
+    expect(readFileSync(join(out, "01-user-folder", "keep.txt"), "utf8")).toBe("mine\n");
+  });
+
+  it("removes only the folders an earlier report.json of this tool lists, and only directories", async () => {
+    const { dir, base } = repo();
+    const out = join(dir, "out");
+    mkdirSync(join(out, "01-old-scenario"), { recursive: true });
+    mkdirSync(join(out, "02-not-listed"), { recursive: true });
+    writeFileSync(join(out, "03-a-file"), "mine\n");
+    const previous = {
+      format: "sideform.browser-agent-explore",
+      version: 1,
+      scenarios: [{ files: { dir: "01-old-scenario" } }, { files: { dir: "03-a-file" } }, { files: { dir: "../escape" } }],
+    };
+    writeFileSync(join(out, "report.json"), JSON.stringify(previous));
+    writeFileSync(join(out, "report.md"), "# old\n");
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model: skippedModel(), url: "http://127.0.0.1:9", out: "out" });
+    expect(r.report.status).toBe("skipped");
+    expect(readdirSync(out).sort()).toEqual(["02-not-listed", "03-a-file", "report.json", "report.md"]);
+    expect(readFileSync(join(out, "report.md"), "utf8")).not.toBe("# old\n");
+  });
+
+  it("refuses a folder whose report.json or report.md is not this tool's, and changes nothing", async () => {
+    const { dir, base } = repo();
+    const out = join(dir, "docs-out");
+    mkdirSync(join(out, "01-x"), { recursive: true });
+    writeFileSync(join(out, "report.json"), JSON.stringify({ mine: true }));
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model: skippedModel(), url: "http://127.0.0.1:9", out: "docs-out" });
+    expect(r.exitCode).toBe(2);
+    expect(r.report.message).toMatch(/not a report of browser-agent-explore/);
+    expect(r.reportPath).toBeUndefined();
+    expect(readFileSync(join(out, "report.json"), "utf8")).toBe(JSON.stringify({ mine: true }));
+    expect(readdirSync(out).sort()).toEqual(["01-x", "report.json"]);
+
+    const out2 = join(dir, "md-out");
+    mkdirSync(out2);
+    writeFileSync(join(out2, "report.md"), "# my notes\n");
+    const r2 = await runExplore({ changedSince: base, cwd: dir, env: {}, model: skippedModel(), url: "http://127.0.0.1:9", out: "md-out" });
+    expect(r2.exitCode).toBe(2);
+    expect(readFileSync(join(out2, "report.md"), "utf8")).toBe("# my notes\n");
+    expect(readdirSync(out2)).toEqual(["report.md"]);
+  });
+});
+
 describe("runExplore: skipped (exit 0)", () => {
   it("a change no user can see: no browser, a skipped report", async () => {
     const { dir, base } = repo({ "docs/x.md": "# docs\n" });
@@ -150,6 +230,15 @@ describe("runExplore: skipped (exit 0)", () => {
     const md = readFileSync(r.reportPath!, "utf8");
     expect(md).toContain("skipped: no user-visible change");
     expect(md).toContain("Only docs changed.");
+  });
+
+  it("a user-visible change with no scenario is not a pass: exit 2", async () => {
+    const { dir, base } = repo();
+    const model = scriptedModel({ userVisible: true, reason: "Adds a Clear button.", scenarios: [] });
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model, url: "http://127.0.0.1:9" });
+    expect(r.exitCode).toBe(2);
+    expect(r.report.status).toBe("error");
+    expect(r.report.message).toMatch(/nothing was tested/);
   });
 
   it("a diff of lockfiles only: skipped before any model call", async () => {
@@ -242,6 +331,59 @@ describe.skipIf(!browser)("runExplore: real Chromium", () => {
     expect(again.exitCode).toBe(0);
     expect(again.report.status).toBe("passed");
     expect(readdirSync(r.outDir).sort()).toEqual(["01-clear-empties-the-list", "report.json", "report.md"]);
+  });
+
+  it("no scenario passed or failed (all inconclusive): exit 2, nothing was proven", async () => {
+    const { dir, base } = repo();
+    // The agent stops without a verdict: the run is done, the outcome inconclusive.
+    const silent = new MockLanguageModelV3({
+      doGenerate: async (options) => (!options.tools?.length ? text(JSON.stringify(PLAN)) : text("I looked at the page.")),
+    });
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model: silent, url, browser: browser! });
+    expect(r.report.summary).toMatchObject({ total: 2, passed: 0, failed: 0, inconclusive: 2 });
+    expect(r.exitCode).toBe(2);
+    expect(r.report.status).toBe("error");
+    expect(r.report.message).toMatch(/nothing was proven/);
+    expect(readFileSync(r.reportPath!, "utf8")).toContain("nothing was proven");
+  });
+
+  it("some passed, some inconclusive: exit 0 with a warning", async () => {
+    const { dir, base } = repo();
+    const mixed = new MockLanguageModelV3({
+      doGenerate: async (options) => {
+        if (!options.tools?.length) return text(JSON.stringify({ ...PLAN, scenarios: [PLAN.scenarios[0], { title: "Look", goal: "[inc] Look at the page.", checks: ["x"] }] }));
+        const prompt = options.prompt as { role: string }[];
+        if (JSON.stringify(prompt).includes("[inc]")) return text("I looked at the page.");
+        return prompt.some((m) => m.role === "tool") ? call("v", "qa_verdict", { verdict: "pass", reason: "Fine." }) : call("r", "browse_read", {});
+      },
+    });
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model: mixed, url, browser: browser! });
+    expect(r.report.summary).toMatchObject({ passed: 1, inconclusive: 1 });
+    expect(r.exitCode).toBe(0);
+    expect(r.report.status).toBe("passed");
+    expect(r.report.message).toMatch(/without a verdict/);
+  });
+
+  it("stopped by the signal after a scenario passed: exit 2, not a pass", async () => {
+    const { dir, base } = repo();
+    const ac = new AbortController();
+    const model = new MockLanguageModelV3({
+      doGenerate: async (options) => {
+        if (!options.tools?.length) return text(JSON.stringify(PLAN));
+        const prompt = options.prompt as { role: string }[];
+        if (JSON.stringify(prompt).includes("[bug]")) {
+          ac.abort(); // SIGINT arrives while the second scenario runs
+          return call("r", "browse_read", {});
+        }
+        return prompt.some((m) => m.role === "tool") ? call("v", "qa_verdict", { verdict: "pass", reason: "Fine." }) : call("r", "browse_read", {});
+      },
+    });
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model, url, browser: browser!, concurrency: 1, signal: ac.signal });
+    expect(r.report.scenarios[0]!.outcome).toBe("passed");
+    expect(r.report.scenarios[1]!.outcome).not.toBe("passed");
+    expect(r.exitCode).toBe(2);
+    expect(r.report.status).toBe("error");
+    expect(r.report.message).toMatch(/stopped/);
   });
 
   it("every scenario in error: exit 2", async () => {
