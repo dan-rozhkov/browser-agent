@@ -46,7 +46,8 @@ Pipeline:
    error paths), self-contained goals (each scenario starts in a fresh context), and
    observable checks. `--context` (the issue, acceptance criteria; cut at 20 000 chars)
    is added. The answer is capped at `--max` after parsing, so an over-long answer is not
-   a failure. `userVisible: false` ends `skipped`, exit 0.
+   a failure. `userVisible: false` ends `skipped`, exit 0. `userVisible: true` with no
+   scenario is exit 2: nothing was tested.
 5. **Runs.** One headless Chromium (`playwright-core`, dynamic import), one isolated
    context per scenario (`playwrightContexts`), at most `--concurrency` at once. Each
    scenario is one `runBrowseAgent(goal + "Pass only if all of these hold: <checks>",
@@ -68,8 +69,16 @@ Pipeline:
 - Per scenario `<nn>-<slug>/final.<ext>` (the QA final screenshot; the extension is the
   real image type, usually `jpg`) and `trace.json` (the `splitTraceAssets` manifest;
   frames in `frames/`).
-- A new run removes the report files and `<nn>-*` folders of an earlier run in the same
-  folder, so stale scenarios never mix in. Other files stay.
+- A new run removes what an earlier run of this tool wrote in the same folder, so stale
+  scenarios never mix in: only when `report.json` has this tool's `format`, and then only
+  `report.json`, `report.md` and the folders its `scenarios[].files.dir` list (a
+  `<nn>-<slug>` name, a real directory, not a symlink). Other files stay. A `report.json` that
+  is not this tool's, or a `report.md` without one, is refused: exit 2 and nothing is
+  written, so `--out evidence` never deletes or overwrites a user's file. A scenario folder
+  that already exists without being listed is left alone (that scenario ends `error`).
+- `url` (and the invalid-URL message) has `user:pass@` and secret-named query params
+  redacted (`redactUrlSecrets`); so do URLs in `message`, scenario `error`, `reason` and
+  `repro`.
 
 Repro steps come from `trace.steps`: `browse_open`, each `browse_act` action (batched
 ones too), `browse_tabs`, `browse_read` and `qa_assert` become a line; snapshots,
@@ -77,12 +86,16 @@ screenshots and `qa_verdict` do not. Typed text is as redacted as in the trace.
 
 ## Exit codes
 
-- `0`: ran and no scenario `failed`, or skipped. Scenarios that ended `inconclusive`
-  or `error` do not fail the run; the report says how many and asks the reader to look.
+- `0`: ran, no scenario `failed` and at least one `passed`; or skipped. When some passed,
+  scenarios that ended `inconclusive` or `error` do not fail the run; the report says how
+  many and asks the reader to look.
 - `1`: at least one scenario `failed` (the verdict, a judge `fail`, or a failed final
   check). This is a finding, not a crash.
-- `2`: could not run: bad arguments, no model key, no URL, git error, planner error,
-  Chromium did not launch, or every scenario ended in an error (nothing was tested).
+- `2`: could not run or proved nothing: bad arguments, no model key, no URL, git error,
+  planner error, no scenario for a user-visible change, Chromium did not launch, the run
+  was stopped (SIGINT/SIGTERM in the bin, `signal` in code; a stopped run is incomplete
+  even when a scenario passed or failed before the stop), or no scenario `passed` or
+  `failed` (all `inconclusive` or `error`: nothing was proven).
   The bin writes the reason to stderr; `report.json` and `report.md` are still written
   when the folder is writable.
 

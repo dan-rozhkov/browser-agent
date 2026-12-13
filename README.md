@@ -878,7 +878,10 @@ OPENROUTER_API_KEY=... APP_URL=http://localhost:5173 \
   `BROWSER_AGENT_MODEL` (default `deepseek/deepseek-v4.1-flash`, reasoning off on OpenRouter),
   `BROWSER_AGENT_JUDGE_MODEL` (optional). The key is never printed.
 
-Output in `--out` (default `.browser-agent/results/explore`; files of an earlier run there are replaced):
+Output in `--out` (default `.browser-agent/results/explore`). A new run removes only what an earlier run of
+this tool wrote there: `report.json`, `report.md` and the scenario folders that `report.json` lists. Other
+files stay. A folder whose `report.json` or `report.md` is not this tool's is refused (exit 2, nothing written).
+`user:pass@` and secret-named query params of the app URL are redacted in the report.
 
 ```
 report.json   status, exitCode, diff files, plan, summary, scenarios[] with outcome, verdict reason,
@@ -889,10 +892,12 @@ report.md     a table, then each scenario (failed first): goal, expected checks,
 01-<slug>/trace.json             the run trace; frames in 01-<slug>/frames/
 ```
 
-Exit codes: `0` ran and no scenario failed (or skipped); `1` at least one scenario failed (a finding);
-`2` could not run: no model key, no URL, a git error, Chromium did not launch, the planner failed, or
-every scenario ended in an error. The message goes to stderr. The last line on stdout is the path of
-`report.md`. A scenario that ended `inconclusive` or `error` does not fail the run, but `report.md` says so.
+Exit codes: `0` ran, no scenario failed and at least one passed (or skipped); `1` at least one scenario
+failed (a finding); `2` could not run or proved nothing: no model key, no URL, a git error, Chromium did
+not launch, the planner failed or wrote no scenario for a user-visible change, the run was stopped
+(SIGINT/SIGTERM, the `signal`), or no scenario passed or failed (all `inconclusive` or `error`). The
+message goes to stderr. The last line on stdout is the path of `report.md`. When some scenarios passed,
+one that ended `inconclusive` or `error` does not fail the run, but `report.md` says so.
 
 The same from code:
 
