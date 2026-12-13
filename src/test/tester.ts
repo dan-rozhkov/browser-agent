@@ -94,7 +94,7 @@ const ACT_SECTION = [
   "You execute ONE step of an automated end-to-end test, in the browser tab that is already open (it is the test's page).",
   "Do exactly this step and nothing more: no extra clicks, no extra typing, no navigation the step does not ask for, no exploring. Do not open a URL unless the step names one. Do not check the result beyond what you need to know the step is done: the test checks it with its own steps.",
   "Start with browse_snapshot to see the page. Prefer one browse_act call (a batch is fine) on elements by index.",
-  "When the step is done, stop calling tools and give an answer that starts with `STEP DONE`, then one short sentence. If you cannot do the step (the element is missing, the page is wrong), give an answer that starts with `STEP FAILED:` and say why in one sentence. Any other answer counts as a failed step.",
+  "When the step is done, stop calling tools and give an answer that starts with `STEP DONE`, then one short sentence. If you cannot do the step (the element is missing, the page is wrong), give an answer that starts with `STEP FAILED:` and say why in one sentence. An answer with neither marker counts as a failed step.",
 ].join("\n");
 
 const READ_ONLY_SECTION = "This is a step of an automated test. Do not change the page: no clicks that change data, no typing, no navigation. Read the page as it is now.";
@@ -403,14 +403,16 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
       const origin = httpOrigin(page.url());
       const { result, trace } = await live("act", template, `Test step: ${instruction}`, { prompt: { principal: "an automated end-to-end test", sections: sections(ACT_SECTION) } });
       const answer = result.answer ?? "";
-      const failed = /^\s*STEP FAILED\b/i.test(answer);
-      const done = /^\s*STEP DONE\b/i.test(answer);
+      // Models often write a sentence before the marker, so the marker counts anywhere in the answer.
+      // STEP FAILED wins over STEP DONE: an answer that names both did not do the step.
+      const failed = /\bSTEP FAILED\b/.test(answer);
+      const done = /\bSTEP DONE\b/.test(answer);
       if (result.status !== "done" || failed || !done) {
         const why = failed
-          ? answer.replace(/^\s*STEP FAILED:?\s*/i, "")
+          ? answer.slice(answer.search(/\bSTEP FAILED\b/)).replace(/^STEP FAILED:?\s*/, "")
           : result.status !== "done"
             ? result.error || answer || result.status
-            : `the answer does not start with STEP DONE: ${answer.trim() || "(empty)"}`;
+            : `the answer has no STEP DONE marker: ${answer.trim() || "(empty)"}`;
         throw from(new AgentStepError(safeMessage(`act "${template}" failed (${result.status}): ${why}`, secrets), step), "live");
       }
       // A popup the step opened took over the agent's tab: replay runs everything on the test's page, so do not cache.

@@ -304,7 +304,7 @@ describe.skipIf(!browser)("createAgentTester (real Chromium)", () => {
     expect(await readdir(dir)).toEqual([]);
   });
 
-  it("act: an answer that does not start with STEP DONE fails the step and is not cached", async () => {
+  it("act: an answer without a STEP DONE marker fails the step and is not cached", async () => {
     const { model } = scriptedModel(() => [
       { tool: "browse_act", input: { action: "type", target: "#new", text: "milk" } },
       { text: "I typed it but could not find the button." },
@@ -312,8 +312,23 @@ describe.skipIf(!browser)("createAgentTester (real Chromium)", () => {
     const t = createAgentTester({ page, model, cache: fileStepCache(dir), scope: SCOPE });
     const err = await t.act("add milk").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(AgentStepError);
-    expect((err as Error).message).toMatch(/does not start with STEP DONE/);
+    expect((err as Error).message).toMatch(/no STEP DONE marker/);
     expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("act: STEP DONE after a sentence still counts, and STEP FAILED anywhere wins", async () => {
+    const ok = scriptedModel(() => [
+      { tool: "browse_act", input: { action: "type", target: "#new", text: "milk" } },
+      { tool: "browse_act", input: { action: "click", target: "Add" } },
+      { text: "The todo was added. STEP DONE: milk is in the list." },
+    ]);
+    await createAgentTester({ page, model: ok.model, cache: fileStepCache(dir), scope: SCOPE }).act("add milk");
+    expect((await readdir(dir)).length).toBe(1);
+
+    const both = scriptedModel(() => [{ text: "STEP DONE? No. STEP FAILED: the Add button is missing." }]);
+    const err = await createAgentTester({ page, model: both.model, scope: SCOPE }).act("add eggs").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AgentStepError);
+    expect((err as Error).message).toMatch(/the Add button is missing/);
   });
 
   it("auto without a model: a failed replay throws the replay error, not the no-model error", async () => {

@@ -808,7 +808,7 @@ const count = await agent.extract("how many todos are listed?");   // always liv
 ```
 
 - **`act(instruction)`**: live, `runBrowseAgent` runs one test step (do exactly the step, nothing more) and is
-  recorded with `trace: { repro: true }`. Success is status `done` and an answer that starts with `STEP DONE`; any
+  recorded with `trace: { repro: true }`. Success is status `done` and an answer with the `STEP DONE` marker (anywhere; `STEP FAILED` wins); any
   other status or answer (`STEP FAILED: <why>` included) throws `AgentStepError` and caches nothing. The replayable
   actions of the run (goto, click, fill, select, press, hover, back, forward, reload, viewport) are cached, unless a
   step was a gap (iframe, upload, tabs, a click that opened a popup...), any field of an action (URL, text, value,
