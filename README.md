@@ -852,6 +852,58 @@ Cache file (`<dir>/<scope slug>-<sha256(scope)[:10]>.json`, written after every 
 Commit the files your tests record; delete a file to re-record its test. `StepCache` (`get`, `set`, `delete`,
 `flush`) is the interface for another store.
 
+## Explore a change (`/explore`)
+
+`browser-agent-explore` tests a pull request the way a QA engineer would. It reads the git diff,
+writes test scenarios for the user-visible behavior that changed, runs each one in a headless
+Chromium in QA mode (with the judge when one is set), and writes a report for a reviewer.
+Design: `docs/specs/2026-12-13-explore-cli-design.md`.
+
+```bash
+OPENROUTER_API_KEY=... APP_URL=http://localhost:5173 \
+  npx browser-agent-explore --changed-since origin/main [--url <url>] [--out <dir>] \
+  [--max 5] [--concurrency 3] [--context issue.md]
+```
+
+- Diff: `git diff <ref>...HEAD`, else `git diff <ref>`. Lockfiles, `.browser-agent/`, `.e2e/`, `dist/`
+  and binary files are dropped. The planner gets at most about 60 KB; the cut is noted in the text.
+- Plan: one structured call gives `{ userVisible, reason, scenarios: [{ title, goal, checks }] }`, at most
+  `--max`. The goals are adversarial: edge inputs, empty states, reload persistence, keyboard use.
+  `--context <file>` (the issue, the acceptance criteria) goes to the planner, and to the judge as context.
+  A change no user can see (or a diff of only dropped files) ends `skipped`: no browser, exit 0.
+- Runs: one isolated browser context per scenario (`playwrightContexts`), `--concurrency` at once,
+  `runBrowseAgent(goal + checks, { url, qa: { judge, onScreenshot }, trace })`.
+- Models (`modelFromEnv`): an OpenAI-compatible provider (peer `@ai-sdk/openai-compatible`).
+  `BROWSER_AGENT_BASE_URL` (default OpenRouter), `BROWSER_AGENT_API_KEY` or `OPENROUTER_API_KEY`,
+  `BROWSER_AGENT_MODEL` (default `deepseek/deepseek-v4.1-flash`, reasoning off on OpenRouter),
+  `BROWSER_AGENT_JUDGE_MODEL` (optional). The key is never printed.
+
+Output in `--out` (default `.browser-agent/results/explore`; files of an earlier run there are replaced):
+
+```
+report.json   status, exitCode, diff files, plan, summary, scenarios[] with outcome, verdict reason,
+              judge, consoleErrors, failedRequests, steps, repro steps, file paths (relative to the folder)
+report.md     a table, then each scenario (failed first): goal, expected checks, verdict, judge,
+              steps to reproduce (from the trace), console errors, failed requests, links
+01-<slug>/final.<jpg|png|webp>   the final screenshot
+01-<slug>/trace.json             the run trace; frames in 01-<slug>/frames/
+```
+
+Exit codes: `0` ran and no scenario failed (or skipped); `1` at least one scenario failed (a finding);
+`2` could not run: no model key, no URL, a git error, Chromium did not launch, the planner failed, or
+every scenario ended in an error. The message goes to stderr. The last line on stdout is the path of
+`report.md`. A scenario that ended `inconclusive` or `error` does not fail the run, but `report.md` says so.
+
+The same from code:
+
+```ts
+import { modelFromEnv, runExplore } from "@sideform/browser-agent/explore";
+
+const { model, judge } = await modelFromEnv();          // or pass your own LanguageModel
+const r = await runExplore({ changedSince: "origin/main", url, model, judge, log: console.error });
+r.exitCode;  r.reportPath;  r.report;                   // never throws for a run failure
+```
+
 ## Page fixtures
 
 A `PageFixture` is the state of a browser before a task: cookies, localStorage,

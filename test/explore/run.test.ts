@@ -1,0 +1,259 @@
+// runExplore end to end: a temp git repo, a tiny local HTTP page, a real headless Chromium, scripted models.
+// The browser part is skipped when Chromium is not installed (npx playwright install chromium).
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { MockLanguageModelV3 } from "ai/test";
+import type { Browser } from "playwright-core";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { runExplore } from "../../src/explore/run.js";
+import type { ExploreReport } from "../../src/explore/report.js";
+
+const usage = {
+  inputTokens: { total: 3, noCache: 3, cacheRead: undefined, cacheWrite: undefined },
+  outputTokens: { total: 4, text: 4, reasoning: undefined },
+};
+const text = (t: string) => ({ finishReason: { unified: "stop" as const, raw: "stop" }, usage, warnings: [] as never[], content: [{ type: "text", text: t }] }) as never;
+const call = (id: string, name: string, input: unknown) =>
+  ({ finishReason: { unified: "tool-calls" as const, raw: "tool_calls" }, usage, warnings: [] as never[], content: [{ type: "tool-call", toolCallId: id, toolName: name, input: JSON.stringify(input) }] }) as never;
+
+const PLAN = {
+  userVisible: true,
+  reason: "Adds a Clear button to the todo list.",
+  scenarios: [
+    { title: "Clear empties the list", goal: "[ok] Click Clear and look at the list.", checks: ["The page says No todos"] },
+    { title: "Clear survives a reload", goal: "[bug] Click Clear, reload the page, look at the list.", checks: ["The list stays empty after a reload"] },
+  ],
+};
+
+/**
+ * One scripted model for the planner and the acting agent. A request without tools is the planner.
+ * An agent run reads the page, clicks Clear, then gives its verdict from the goal marker.
+ */
+function scriptedModel(plan: unknown = PLAN) {
+  return new MockLanguageModelV3({
+    doGenerate: async (options) => {
+      if (!options.tools?.length) return text(JSON.stringify(plan));
+      const prompt = options.prompt as { role: string; content: unknown }[];
+      const tools = prompt.filter((m) => m.role === "tool").length;
+      const all = JSON.stringify(prompt);
+      const bug = all.includes("[bug]");
+      if (tools === 0) return call(`c${tools}`, "browse_read", {});
+      if (tools === 1) return call(`c${tools}`, "browse_act", { action: "click", target: "Clear" });
+      return call(`c${tools}`, "qa_verdict", bug ? { verdict: "fail", reason: "After a reload the cleared todos are back." } : { verdict: "pass", reason: "The list says No todos." });
+    },
+  });
+}
+const judgeModel = () => new MockLanguageModelV3({ doGenerate: async () => text(JSON.stringify({ verdict: "pass", reason: "The page shows No todos." })) });
+
+const PAGE = `<!doctype html><title>Todos</title><h1>Todos</h1>
+<ul id="list"><li>Buy milk</li></ul><button type="button" onclick="document.getElementById('list').innerHTML='<li>No todos</li>'">Clear</button>
+<script>console.error("todo store failed to load")</script>`;
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" });
+}
+
+/** A repo with a base commit and one change on top. Returns the dir and the base sha. */
+function repo(change: Record<string, string> = { "src/main.ts": "export const clear = () => [];\n", "package-lock.json": "{}\n" }) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "explore-run-")));
+  git(dir, "init", "-q", "-b", "main");
+  writeFileSync(join(dir, "README.md"), "app\n");
+  git(dir, "add", ".");
+  git(dir, "commit", "-qm", "base");
+  const base = git(dir, "rev-parse", "HEAD").trim();
+  for (const [file, body] of Object.entries(change)) {
+    execFileSync("mkdir", ["-p", join(dir, file, "..")]);
+    writeFileSync(join(dir, file), body);
+  }
+  git(dir, "add", ".");
+  git(dir, "commit", "-qm", "change");
+  return { dir, base };
+}
+
+/** Headless shells installed for other Playwright versions, newest first (the default one may be missing). */
+function installedShells(): string[] {
+  const root = process.env.PLAYWRIGHT_BROWSERS_PATH || join(homedir(), process.platform === "darwin" ? "Library/Caches/ms-playwright" : ".cache/ms-playwright");
+  if (!existsSync(root)) return [];
+  return readdirSync(root)
+    .filter((d) => d.startsWith("chromium_headless_shell-"))
+    .sort()
+    .reverse()
+    .flatMap((d) => readdirSync(join(root, d)).filter((p) => p.startsWith("chrome-headless-shell")).map((p) => join(root, d, p, process.platform === "win32" ? "chrome-headless-shell.exe" : "chrome-headless-shell")))
+    .filter((p) => existsSync(p));
+}
+
+async function launch(): Promise<Browser | undefined> {
+  const { chromium } = await import("playwright-core");
+  for (const executablePath of [undefined, ...installedShells()]) {
+    try {
+      return await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
+    } catch {
+      // try the next one
+    }
+  }
+  return undefined;
+}
+const browser = await launch();
+
+describe("runExplore: could not run (exit 2)", () => {
+  it("without a model key: exit 2 and a report that says why", async () => {
+    const { dir, base } = repo();
+    const r = await runExplore({ changedSince: base, cwd: dir, env: { APP_URL: "http://127.0.0.1:9" } });
+    expect(r.exitCode).toBe(2);
+    expect(r.report.status).toBe("error");
+    expect(r.report.message).toMatch(/BROWSER_AGENT_API_KEY or OPENROUTER_API_KEY/);
+    expect(readFileSync(r.reportPath!, "utf8")).toContain("could not run");
+    expect(r.outDir).toBe(join(dir, ".browser-agent/results/explore"));
+  });
+
+  it("without an app URL", async () => {
+    const { dir, base } = repo();
+    const model = scriptedModel();
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model });
+    expect(r.exitCode).toBe(2);
+    expect(r.report.message).toMatch(/--url/);
+    expect(model.doGenerateCalls).toHaveLength(0);
+  });
+
+  it("with a bad ref (git error)", async () => {
+    const { dir } = repo();
+    const r = await runExplore({ changedSince: "no-such-ref", cwd: dir, env: {}, model: scriptedModel(), url: "http://127.0.0.1:9" });
+    expect(r.exitCode).toBe(2);
+    expect(r.report.message).toMatch(/^git: /);
+  });
+
+  it("the bin: missing key exits 2 with a message on stderr and prints the report path", () => {
+    const { dir, base } = repo();
+    const cli = join(import.meta.dirname, "../../src/explore/cli.ts");
+    const env = { PATH: process.env.PATH, HOME: process.env.HOME, APP_URL: "http://127.0.0.1:9" };
+    const r = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), cli, "--changed-since", base], { cwd: dir, env, encoding: "utf8" });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("could not run: no model");
+    expect(r.stdout.trim()).toBe(join(dir, ".browser-agent/results/explore/report.md"));
+    const bad = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), cli], { cwd: dir, env, encoding: "utf8" });
+    expect(bad.status).toBe(2);
+    expect(bad.stderr).toContain("--changed-since <ref> is required");
+  });
+});
+
+describe("runExplore: skipped (exit 0)", () => {
+  it("a change no user can see: no browser, a skipped report", async () => {
+    const { dir, base } = repo({ "docs/x.md": "# docs\n" });
+    const model = scriptedModel({ userVisible: false, reason: "Only docs changed.", scenarios: [] });
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model, url: "http://127.0.0.1:9" });
+    expect(r.exitCode).toBe(0);
+    expect(r.report.status).toBe("skipped");
+    const md = readFileSync(r.reportPath!, "utf8");
+    expect(md).toContain("skipped: no user-visible change");
+    expect(md).toContain("Only docs changed.");
+  });
+
+  it("a diff of lockfiles only: skipped before any model call", async () => {
+    const { dir, base } = repo({ "package-lock.json": "{\"a\":1}\n" });
+    const model = scriptedModel();
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model });
+    expect(r.exitCode).toBe(0);
+    expect(r.report.status).toBe("skipped");
+    expect(model.doGenerateCalls).toHaveLength(0);
+  });
+});
+
+describe.skipIf(!browser)("runExplore: real Chromium", () => {
+  let server: Server;
+  let url: string;
+  beforeAll(async () => {
+    server = createServer((_req, res) => {
+      res.setHeader("content-type", "text/html");
+      res.end(PAGE);
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+  });
+  afterAll(async () => {
+    server?.close();
+    await browser?.close();
+  });
+
+  it("runs every scenario, writes the report files, and exits 1 for a failed scenario", async () => {
+    const { dir, base } = repo();
+    const model = scriptedModel();
+    const judge = judgeModel();
+    const logs: string[] = [];
+    const r = await runExplore({
+      changedSince: base,
+      cwd: dir,
+      env: {},
+      model,
+      modelId: "scripted",
+      judge,
+      judgeId: "scripted-judge",
+      url,
+      browser: browser!,
+      context: "Issue: add a Clear button.",
+      log: (l) => logs.push(l),
+    });
+    expect(r.exitCode).toBe(1);
+    const report = JSON.parse(readFileSync(r.jsonPath!, "utf8")) as ExploreReport;
+    expect(report).toMatchObject({ status: "failed", exitCode: 1, url, model: "scripted", judgeModel: "scripted-judge", summary: { total: 2, passed: 1, failed: 1, inconclusive: 0, error: 0 } });
+    expect(report.diff).toMatchObject({ files: ["src/main.ts"], dropped: [{ path: "package-lock.json", reason: "lockfile" }] });
+
+    // The planner saw the diff and the context; the lockfile stayed out.
+    const plannerPrompt = JSON.stringify(model.doGenerateCalls.find((c) => !c.tools?.length)!.prompt);
+    expect(plannerPrompt).toContain("export const clear");
+    expect(plannerPrompt).toContain("Issue: add a Clear button.");
+    expect(plannerPrompt).not.toContain("package-lock.json");
+
+    const [ok, bug] = report.scenarios;
+    expect(ok).toMatchObject({ id: "01-clear-empties-the-list", outcome: "passed", verdict: "pass", judge: { verdict: "pass" }, steps: 3 });
+    expect(bug).toMatchObject({ id: "02-clear-survives-a-reload", outcome: "failed", verdict: "fail", reason: "After a reload the cleared todos are back." });
+    expect(bug!.judge).toBeUndefined(); // the judge reviews passes only
+    expect(ok!.consoleErrors.join()).toContain("todo store failed to load");
+    expect(bug!.repro).toEqual([`Open ${url}`, "Read the page", 'Click "Clear"']);
+
+    for (const sc of report.scenarios) {
+      expect(sc.files.finalScreenshot).toMatch(new RegExp(`^${sc.id}/final\\.(png|jpg|webp)$`));
+      expect(readFileSync(join(r.outDir, sc.files.finalScreenshot!)).length).toBeGreaterThan(500);
+      const trace = JSON.parse(readFileSync(join(r.outDir, sc.files.trace!), "utf8"));
+      expect(trace.format).toBe("sideform.browse-trace");
+      expect(trace.frames.length).toBeGreaterThan(0);
+      for (const f of trace.frames) {
+        expect(f.src).toMatch(/^frames\//);
+        expect(existsSync(join(r.outDir, sc.id, f.src))).toBe(true);
+      }
+      expect(JSON.stringify(trace)).not.toContain("base64,");
+    }
+
+    const md = readFileSync(r.reportPath!, "utf8");
+    expect(md).toContain("FAILED: at least one scenario found a defect");
+    expect(md).toContain("| 2 | Clear survives a reload | failed |");
+    expect(md).toContain("### FAILED: Clear survives a reload");
+    expect(md.indexOf("### FAILED")).toBeLessThan(md.indexOf("### passed"));
+    expect(md).toContain('3. Click "Clear"');
+    expect(md).toContain("todo store failed to load");
+    expect(md).toContain("(02-clear-survives-a-reload/final.");
+    expect(logs.some((l) => l.includes("failed") && l.includes("02-clear-survives-a-reload"))).toBe(true);
+
+    // A second run in the same folder replaces the scenario folders of the first.
+    const again = await runExplore({ changedSince: base, cwd: dir, env: {}, model: scriptedModel({ ...PLAN, scenarios: [PLAN.scenarios[0]] }), url, browser: browser! });
+    expect(again.exitCode).toBe(0);
+    expect(again.report.status).toBe("passed");
+    expect(readdirSync(r.outDir).sort()).toEqual(["01-clear-empties-the-list", "report.json", "report.md"]);
+  });
+
+  it("every scenario in error: exit 2", async () => {
+    const { dir, base } = repo();
+    const broken = new MockLanguageModelV3({
+      doGenerate: async (options) => {
+        if (!options.tools?.length) return text(JSON.stringify({ ...PLAN, scenarios: [PLAN.scenarios[0]] }));
+        throw new Error("provider down");
+      },
+    });
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model: broken, url, browser: browser! });
+    expect(r.exitCode).toBe(2);
+    expect(r.report.scenarios[0]).toMatchObject({ outcome: "error", error: expect.stringContaining("provider down") });
+  });
+});
