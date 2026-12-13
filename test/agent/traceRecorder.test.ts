@@ -695,3 +695,24 @@ describe("known secret values: typed text without a controller result (fail clos
     expect(shots).toBeGreaterThan(0);
   });
 });
+
+describe("repro: an action that opened a tab", () => {
+  it("ends the step's repro with a popup gap (single action and batch entry)", async () => {
+    const r = createBrowseTraceRecorder({ goal: "g", now: clock(), repro: true });
+    const loc = { kind: "role", role: "link", name: "Open help" };
+    await r.onToolCall({ toolName: "browse_act", input: { action: "click", target: "Open help" } })({
+      output: JSON.stringify({ changed: true, openedTab: { tabId: 2, url: "http://x/", title: "x" }, __repro: { locator: loc } }),
+    });
+    await r.onToolCall({ toolName: "browse_act", input: { actions: [{ action: "click", target: "Open help" }, { action: "click", target: "Open help" }] } })({
+      output: JSON.stringify({ completed: 2, results: [{ openedTab: { tabId: 3, url: "http://x/", title: "x" } }, {}], __repro: { batch: [{ locator: loc }, { locator: loc }] } }),
+    });
+    await r.onToolCall({ toolName: "browse_act", input: { action: "click", target: "Open help" } })({
+      output: JSON.stringify({ changed: true, __repro: { locator: loc } }),
+    });
+    const t = r.finish({ status: "done" });
+    expect(t.steps[0]!.repro!.map((a) => a.op)).toEqual(["click", "gap"]);
+    expect(t.steps[0]!.repro![1]).toMatchObject({ gap: "popup" });
+    expect(t.steps[1]!.repro!.map((a) => a.op)).toEqual(["click", "click", "gap"]);
+    expect(t.steps[2]!.repro!.map((a) => a.op)).toEqual(["click"]);
+  });
+});
