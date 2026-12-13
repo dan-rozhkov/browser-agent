@@ -40,6 +40,8 @@ Newline-delimited JSON-RPC 2.0:
   the context). `ping` and `tools/list` are answered at once.
 - stdout carries only JSON-RPC. Logs go to stderr and never contain env values or tool
   arguments (typed text may be a secret).
+- No tool result carries the `user:pass@` of a URL: Chromium keeps the credentials of
+  `APP_URL` in the page URL, so `callTool` removes the userinfo of every URL in each text part.
 
 ### Browser
 
@@ -67,8 +69,9 @@ overlay on the app under test) and `controllerBridge` over it.
 - Output paths (`save_screenshot`, `start_recording`): resolved against the server's
   working directory, refused when outside it (`..`, an absolute path elsewhere, or a
   symlinked directory that leads out, checked with `realpath` after the parent directory is
-  made). The extension must be `.png` / `.webm`. The result carries the path relative to the
-  working directory.
+  made), and refused when the path itself is a symlink (`lstat`; checked again before
+  `stop_recording` saves the video). The extension must be `.png` / `.webm`. The result
+  carries the path relative to the working directory.
 - Recording: Playwright records a video only for a context made with `recordVideo`, so
   `start_recording` makes a new context with the old context's `storageState` and reopens
   the current URL (http, https, file or data); `stop_recording` swaps back the same way,

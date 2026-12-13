@@ -1,7 +1,7 @@
 // The tools of the MCP server: the seven browse tools (run by the package's one executor,
 // `executeBrowseTool`), `browse_assert` (the QA checks of `qa_assert`), `save_screenshot`
 // and `start_recording` / `stop_recording`.
-import { mkdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { z, type ZodTypeAny } from "zod";
 import { browseToolDefinitions } from "../agent/tools.js";
@@ -60,6 +60,19 @@ export class DiagnosticsHistory {
 
 const text = (value: string): McpContent => ({ type: "text", text: value });
 
+/**
+ * Removes `user:pass@` from every URL in `value`. Chromium keeps the userinfo of `APP_URL` in the page URL,
+ * so without this each `url` in a result (browse_open, browse_tabs, save_screenshot, ...) would echo it.
+ */
+export function stripUrlUserinfo(value: string): string {
+  return value.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^/?#@\s"'<>`\\]*@/gi, "$1");
+}
+
+/** The result with the userinfo of every URL in its text parts removed. */
+function withoutUserinfo(result: McpToolResult): McpToolResult {
+  return { ...result, content: result.content.map((c) => (c.type === "text" ? { ...c, text: stripUrlUserinfo(c.text) } : c)) };
+}
+
 /** A tool output string (JSON) as an MCP result; an output with a top-level `error` is an error result. */
 function fromOutput(output: string, ctx: McpToolContext): McpToolResult {
   const parsed = parseResultObject(output);
@@ -90,7 +103,8 @@ function resolveOpenUrl(url: unknown, appUrl: string | undefined): { url: string
 
 /**
  * Resolves `path` against `cwd` and refuses a path outside it (`..`, an absolute path elsewhere,
- * or a symlinked directory that leads out). Creates the parent directory.
+ * or a symlinked directory that leads out) and a path that is itself a symlink (it could point
+ * anywhere). Creates the parent directory.
  */
 export async function resolveOutputPath(path: string, cwd: string, ext: string): Promise<string> {
   if (path.trim() === "") throw new Error("`path` is empty.");
@@ -106,7 +120,14 @@ export async function resolveOutputPath(path: string, cwd: string, ext: string):
   // A symlink in the directory part could lead out of the working directory.
   const real = resolve(await realpath(dirname(abs)), abs.slice(dirname(abs).length + 1));
   if (!inside(real)) throw new Error("`path` must be inside the server's working directory.");
+  await refuseSymlink(real);
   return real;
+}
+
+/** Throws when `path` is a symlink (dangling or not): writing through it could leave the working directory. */
+export async function refuseSymlink(path: string): Promise<void> {
+  const st = await lstat(path).catch(() => null);
+  if (st?.isSymbolicLink()) throw new Error("`path` is a symlink; refusing to write through it.");
 }
 
 /** Splits a `data:image/...;base64,` URL into the MCP image fields. */
@@ -247,8 +268,15 @@ export function hasTool(name: string): boolean {
   return BY_NAME.has(name);
 }
 
-/** Runs one tool. Invalid arguments and thrown errors become `isError` results; never rejects. */
+/**
+ * Runs one tool. Invalid arguments and thrown errors become `isError` results; never rejects.
+ * No text part carries the `user:pass@` of a URL (the credentials of `APP_URL`).
+ */
 export async function callTool(name: string, rawArgs: unknown, ctx: McpToolContext): Promise<McpToolResult> {
+  return withoutUserinfo(await runTool(name, rawArgs, ctx));
+}
+
+async function runTool(name: string, rawArgs: unknown, ctx: McpToolContext): Promise<McpToolResult> {
   const tool = BY_NAME.get(name);
   if (!tool) return failure(`Unknown tool: ${name}.`);
   const parsed = tool.schema.safeParse(rawArgs ?? {});
