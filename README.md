@@ -116,6 +116,7 @@ await close();
 | `@sideform/browser-agent/agent` | the browse agent mode: prompt, tool definitions, limits, session core (zod only, no `ai`) |
 | `@sideform/browser-agent/agent/session` | the light part of `/agent`: limits, result helpers, session core, `singleUseTool`. No zod, no schemas, no descriptions: use it in a browser bundle |
 | `@sideform/browser-agent/agent/ai-sdk` | `runBrowseAgent` (peer: `ai`) |
+| `@sideform/browser-agent/test` | `createAgentTester`, `fileStepCache`: agent steps in a Playwright-driven test with a committed step cache (Node only, peers: `ai`, `playwright-core`) |
 
 **Name collisions at the root.** Two names exist in more than one layer.
 The root barrel exports the controller's `MAX_SNAPSHOT_ELEMENTS` (both are
@@ -781,6 +782,146 @@ Secret text becomes `process.env.QA_SECRET_<n>`; cookies and storage are not exp
 `page.route` and the emulation becomes `test.use`. The renderer checks every field it reads, so a hand-edited trace
 gives gaps and never broken code.
 
+## Agent steps in tests (`/test`)
+
+Natural-language steps in a test that drives its own Playwright page (Vitest + `playwright-core`, or any runner).
+A verified step is stored in a committed cache and replays with Playwright, without a model call, in CI too.
+Design: `docs/specs/2026-12-13-agent-test-steps-design.md`.
+
+```ts
+import { chromium } from "playwright-core";
+import { createAgentTester, fileStepCache } from "@sideform/browser-agent/test";
+
+const cache = fileStepCache(".browser-agent/cache");      // commit this directory
+const page = await (await chromium.launch()).newPage();
+await page.goto("http://localhost:5173");                  // deterministic steps stay plain Playwright
+
+const agent = createAgentTester({
+  page,                                                    // the agent drives THIS page (same context, same state)
+  model,                                                   // optional: only live steps need it
+  cache,
+  scope: "tests/todos.test.ts > todos > adds a todo",      // stable id of the test; one cache file per scope
+});
+await agent.act("add a todo called {item}", { params: { item: "milk" } });
+await agent.assert("the list shows milk");                 // throws AgentAssertionError when false
+const count = await agent.extract("how many todos are listed?");   // always live
+```
+
+- **`act(instruction)`**: live, `runBrowseAgent` runs one test step (do exactly the step, nothing more) and is
+  recorded with `trace: { repro: true }`. Success is status `done` and an answer with the `STEP DONE` marker (anywhere; `STEP FAILED` wins); any
+  other status or answer (`STEP FAILED: <why>` included) throws `AgentStepError` and caches nothing. The replayable
+  actions of the run (goto, click, fill, select, press, hover, back, forward, reload, viewport) are cached, unless a
+  step was a gap (iframe, upload, tabs, a click that opened a popup...), any field of an action (URL, text, value,
+  key, locator) holds a secret, the step left the agent on another tab, or nothing replayable ran. A goto to the
+  page's own origin is stored as path, query and hash and replays against the page's origin when the step starts, so
+  the cache survives the app moving to another port. Replay runs the actions with Playwright, the locators resolved
+  as in the Playwright export (`getByRole` with an exact name, `getByTestId`, `getByLabel` exact...), 5 s per action
+  (`replayTimeoutMs`).
+- **`assert(claim)`**: live, a QA run (`qa`, with `judge` when given) checks the claim without changing the page.
+  `passed` passes; anything else throws `AgentAssertionError` with the reason or the outcome. It is cached only when
+  the outcome is `passed`, every `qa_assert` check of the run passed and is deterministic (`text`, `element`,
+  `value`, `count`, `url`, with a selector or a recorded locator), no check holds a secret param value, the run did
+  not act on the page, the run did not read the page (snapshot, read, screenshot, find images) after its last
+  `qa_assert`, and the model (`judge` when given, else `model`) answers that the checks, all true, prove the claim on
+  their own (`{ covers, reason }`; a failed question counts as no). A pass needs no checks, so without this a weak
+  check (the text "milk" for "milk, eggs and bread") would replay green after a regression. Otherwise the assert runs
+  live every time. Replay polls the cached checks for up to 5 s, like `expect`.
+- **`extract(question)`**: always live, never cached; it throws in `replay` mode. Returns the answer text.
+- **Modes** (`mode`, else env `BROWSER_AGENT_CACHE`): `auto` (default) replays a cached step and runs live when there
+  is no entry or the replay fails (the live result decides, and re-records or removes the entry); `replay` never calls
+  a model: a missing entry throws `AgentStepError`, a failed act replay throws `AgentStepError` naming the action, a
+  failed assert replay throws `AgentAssertionError` naming the check; `live` (env `off` or `live`) never reads the
+  cache and always writes it. In `auto` without a model, a failed replay throws the replay error the same way (with a
+  note that a model would re-run the step live), not the no-model error.
+- **Keys**: sha256 of the kind, the instruction template and the params (sorted JSON), plus `#<n>`, the ordinal of
+  the same key in the test, so a repeated step has its own entry. `{name}` placeholders are filled from `params`.
+- **No model**: a step that has to run live throws `AgentStepError` "no model: set OPENROUTER_API_KEY or BROWSER_AGENT_API_KEY ...". The host builds the model (the package does not read keys here).
+- **Messages** never hold base64, data URLs or the values of secret-named params (`password`, `token`, `code`...).
+- **Dialogs**: during a live step the agent's tab accepts alerts and dismisses confirms and prompts. After the step
+  those listeners are taken off the test's page, so its own `page.on("dialog")` (or Playwright's default) decides.
+- **Several processes**: `flush` reads the scope file again and applies only its own sets and deletes, with a random
+  temp file name, so workers that record the same scope one after the other keep each other's entries.
+- `onTrace(trace, step)` gets the run trace of each live step (with frames). `steps` lists every step with its
+  source (`replay` or `live`), time and result.
+- A failed replay in `auto` may have run part of its actions before the live run starts; the live agent sees that page.
+
+Cache file (`<dir>/<scope slug>-<sha256(scope)[:10]>.json`, written after every change, sorted keys, no timestamps):
+
+```json
+{
+  "format": "sideform.agent-steps",
+  "version": 1,
+  "scope": "tests/todos.test.ts > todos > adds a todo",
+  "steps": {
+    "<sha256>#0": { "kind": "act", "instruction": "add a todo called {item}", "actions": [
+      { "op": "fill", "locator": { "kind": "label", "value": "New todo" }, "text": "milk" },
+      { "op": "click", "locator": { "kind": "role", "role": "button", "name": "Add" } } ] },
+    "<sha256>#0": { "kind": "assert", "instruction": "the list shows milk", "checks": [
+      { "check": { "type": "text", "text": "milk" } } ] }
+  }
+}
+```
+
+Commit the files your tests record; delete a file to re-record its test. `StepCache` (`get`, `set`, `delete`,
+`flush`) is the interface for another store.
+
+## Explore a change (`/explore`)
+
+`browser-agent-explore` tests a pull request the way a QA engineer would. It reads the git diff,
+writes test scenarios for the user-visible behavior that changed, runs each one in a headless
+Chromium in QA mode (with the judge when one is set), and writes a report for a reviewer.
+Design: `docs/specs/2026-12-13-explore-cli-design.md`.
+
+```bash
+OPENROUTER_API_KEY=... APP_URL=http://localhost:5173 \
+  npx browser-agent-explore --changed-since origin/main [--url <url>] [--out <dir>] \
+  [--max 5] [--concurrency 3] [--context issue.md]
+```
+
+- Diff: `git diff <ref>...HEAD`, else `git diff <ref>`. Lockfiles, `.browser-agent/`, `.e2e/`, `dist/`
+  and binary files are dropped. The planner gets at most about 60 KB; the cut is noted in the text.
+- Plan: one structured call gives `{ userVisible, reason, scenarios: [{ title, goal, checks }] }`, at most
+  `--max`. The goals are adversarial: edge inputs, empty states, reload persistence, keyboard use.
+  `--context <file>` (the issue, the acceptance criteria) goes to the planner, and to the judge as context.
+  A change no user can see (or a diff of only dropped files) ends `skipped`: no browser, exit 0.
+- Runs: one isolated browser context per scenario (`playwrightContexts`), `--concurrency` at once,
+  `runBrowseAgent(goal + checks, { url, qa: { judge, onScreenshot }, trace })`.
+- Models (`modelFromEnv`): an OpenAI-compatible provider (peer `@ai-sdk/openai-compatible`).
+  `BROWSER_AGENT_BASE_URL` (default OpenRouter), `BROWSER_AGENT_API_KEY` or `OPENROUTER_API_KEY`,
+  `BROWSER_AGENT_MODEL` (default `deepseek/deepseek-v4.1-flash`, reasoning off on OpenRouter),
+  `BROWSER_AGENT_JUDGE_MODEL` (optional). The key is never printed.
+
+Output in `--out` (default `.browser-agent/results/explore`). A new run removes only what an earlier run of
+this tool wrote there: `report.json`, `report.md` and the scenario folders that `report.json` lists. Other
+files stay. A folder whose `report.json` or `report.md` is not this tool's is refused (exit 2, nothing written).
+`user:pass@` and secret-named query params of the app URL are redacted in the report.
+
+```
+report.json   status, exitCode, diff files, plan, summary, scenarios[] with outcome, verdict reason,
+              judge, consoleErrors, failedRequests, steps, repro steps, file paths (relative to the folder)
+report.md     a table, then each scenario (failed first): goal, expected checks, verdict, judge,
+              steps to reproduce (from the trace), console errors, failed requests, links
+01-<slug>/final.<jpg|png|webp>   the final screenshot
+01-<slug>/trace.json             the run trace; frames in 01-<slug>/frames/
+```
+
+Exit codes: `0` ran, no scenario failed and at least one passed (or skipped); `1` at least one scenario
+failed (a finding); `2` could not run or proved nothing: no model key, no URL, a git error, Chromium did
+not launch, the planner failed or wrote no scenario for a user-visible change, the run was stopped
+(SIGINT/SIGTERM, the `signal`), or no scenario passed or failed (all `inconclusive` or `error`). The
+message goes to stderr. The last line on stdout is the path of `report.md`. When some scenarios passed,
+one that ended `inconclusive` or `error` does not fail the run, but `report.md` says so.
+
+The same from code:
+
+```ts
+import { modelFromEnv, runExplore } from "@sideform/browser-agent/explore";
+
+const { model, judge } = await modelFromEnv();          // or pass your own LanguageModel
+const r = await runExplore({ changedSince: "origin/main", url, model, judge, log: console.error });
+r.exitCode;  r.reportPath;  r.report;                   // never throws for a run failure
+```
+
 ## Page fixtures
 
 A `PageFixture` is the state of a browser before a task: cookies, localStorage,
@@ -1021,6 +1162,79 @@ cost the journal anything; a snapshot, read or screenshot reads no marker.
   start, stop) have settled, or at the latest `CHECKPOINT_SETTLE_CAP_MS` (30 s, option `settleCapMs`) after the stop was requested
   when the browser does not answer (best effort). The recorder has `idle()` for the unbounded wait.
 - Pen Editor does not use this yet (its browser lives on between `browse_agent` calls).
+
+## MCP server (`/mcp`)
+
+A stdio MCP server that gives a coding agent (Claude Code, Codex, any MCP client) a live
+browser on the app under test: look at it, click through it, check results, and save
+screenshots and videos as evidence files. Node only; peer: `playwright-core` and a
+Chromium (`npx playwright install chromium`). No other dependency: the protocol
+(newline-delimited JSON-RPC 2.0: `initialize`, `ping`, `tools/list`, `tools/call`) is
+written by hand. Design: `docs/specs/2026-12-13-mcp-server-design.md`.
+
+```json
+{
+  "mcpServers": {
+    "browser": {
+      "command": "node",
+      "args": ["node_modules/@sideform/browser-agent/dist/mcp/bin.js"],
+      "env": { "APP_URL": "http://localhost:5173" }
+    }
+  }
+}
+```
+
+With the package installed (`npm i @sideform/browser-agent playwright-core`), the bin is
+`npx browser-agent-mcp`. Claude Code: `claude mcp add browser --env APP_URL=http://localhost:5173 -- npx browser-agent-mcp`.
+Codex (`~/.codex/config.toml`): `[mcp_servers.browser]` with `command = "npx"`, `args = ["browser-agent-mcp"]`,
+`env = { APP_URL = "http://localhost:5173" }`.
+
+Environment:
+
+| Variable | Meaning |
+|---|---|
+| `APP_URL` | The app under test. `browse_open` without `url` opens it; a `url` that starts with `/` resolves against it. |
+| `BROWSER_AGENT_HEADLESS=0` | Show the browser window (default headless). |
+| `BROWSER_AGENT_EXECUTABLE_PATH` | A Chromium binary to launch instead of Playwright's own. |
+
+One server process has one browser, one context and one current page. Chromium starts on
+the first browser tool call and closes when stdin ends or on SIGTERM/SIGINT. Tool calls
+run one at a time. stdout carries only JSON-RPC; logs go to stderr and never print env
+values. Tool results never carry the `user:pass@` of a URL (Chromium keeps the credentials
+of `APP_URL` in the page URL; the server removes them from every text part).
+
+Tools:
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `browse_open` | `url?` | The package's `browse_open` (result with a `snapshot`), plus the `APP_URL` rules above. |
+| `browse_snapshot` | none | Interactive elements with indexes and a `snapshotId`. |
+| `browse_screenshot` | `annotate?`, `waitFor?` | The JSON (without `imageData`) as text, and the image as MCP image content (JPEG). |
+| `browse_act` | `action` or `actions[]`, `index` + `snapshotId` or `target`, `text`, `key`, ... | Click, type, select, press, scroll, upload, viewport, ...; a batch of up to 10. |
+| `browse_read` | `maxChars?`, `selector?` | Visible text. |
+| `browse_tabs` | `action`, `tabId?`, `url?` | List, switch, close and open tabs. |
+| `browse_find_images` | `minWidth?`, `minHeight?`, `limit?` | Images on the page. |
+| `browse_assert` | `checks` (1 to 10 `QaCheck`s) | The deterministic checks of `qa_assert` (QA mode): `{ passed, results }`, one result per check. `no_console_errors` / `no_failed_requests` count everything since the browser started. |
+| `save_screenshot` | `path` (`.png`), `fullPage?` | Writes a PNG of the current page; `path` is relative to the server's working directory and must stay inside it (no `..`, no absolute path elsewhere, no symlinked folder out, and `path` itself must not be a symlink). Returns the path. |
+| `start_recording` | `path` (`.webm`) | Moves the browser to a new context with `recordVideo` (same cookies, storage and URL; in-page state such as an open dialog is lost). Same path rules; `stop_recording` checks again that `path` is not a symlink. |
+| `stop_recording` | none | Closes the recording context, writes the video, and moves back to a context without video on the same URL. Only the first tab of the recording is in the video. |
+
+The seven browse tools run through `executeBrowseTool` over
+`controllerBridge(new BrowserController(new PlaywrightTarget(context), { cursor: false }))`,
+with the descriptions of `browseToolDefinitions`. Their input schemas are the zod schemas,
+converted to JSON Schema by a small converter (`zodToJsonSchema`, exported); each call is
+validated with the zod schema itself, so `browse_act`'s strict-mode placeholder clean-up
+still runs. Invalid arguments, a refused path and a tool `{ error }` come back as a tool
+result with `isError: true`; an unknown method or tool is a JSON-RPC error.
+
+In-process (tests, a host with its own streams):
+
+```ts
+import { startBrowserAgentMcpServer } from "@sideform/browser-agent/mcp";
+
+const server = startBrowserAgentMcpServer({ input, output, appUrl, cwd, headless: true });
+await server.closed; // after `input` ends and the browser is closed
+```
 
 ## Isomorphism
 

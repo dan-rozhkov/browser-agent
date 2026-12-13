@@ -302,6 +302,12 @@ function partialBatchRepro(input: unknown, redactedArgs: unknown, parsed: Record
   return batchRepro(input.actions, isObject(redactedArgs) ? redactedArgs : {}, parsed, capture, true);
 }
 
+/** True when a `browse_act` result (or an entry of a batch) says the action opened a tab. */
+function openedTabOf(parsed: Record<string, unknown>): boolean {
+  if (isObject(parsed.openedTab)) return true;
+  return Array.isArray(parsed.results) && parsed.results.some((r) => isObject(r) && isObject(r.openedTab));
+}
+
 /** Maps a finished, ok step to repro actions. Returns undefined for read-only tools (nothing to record). */
 function reproOfStep(tool: string, input: unknown, redactedArgs: unknown, parsed: Record<string, unknown>, capture: unknown): BrowseTraceReproAction[] | undefined {
   const inp = isObject(input) ? input : {};
@@ -907,6 +913,10 @@ export function createBrowseTraceRecorder(opts: BrowseTraceRecorderOptions): Bro
             // A batch that stopped part-way: its completed actions did run. A single failed action is a dead end.
             const repro = partialBatchRepro(call.input, args, parsed, reproCapture);
             if (repro) step.repro = repro;
+          }
+          // An action that opened a tab moved the agent to it: what follows runs there, which a replay on one page cannot do.
+          if (reproOn && call.toolName === "browse_act" && openedTabOf(parsed)) {
+            step.repro = [...(step.repro ?? []), { op: "gap", gap: "popup", note: "opened a tab" }];
           }
           if (step.output !== undefined) step.output = capTraceText(step.output, BROWSE_TRACE_OUTPUT_MAX_CHARS);
           const fresh = harvestDiagnostics(parsed, consoleLog.seen, networkLog.seen);
