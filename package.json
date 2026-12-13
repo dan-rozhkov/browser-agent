@@ -12,6 +12,9 @@
     "LICENSE"
   ],
   "main": "./dist/index.js",
+  "bin": {
+    "browser-agent-mcp": "dist/mcp/bin.js"
+  },
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
@@ -77,6 +80,10 @@
     "./agent/ai-sdk": {
       "types": "./dist/agent/aiSdk.d.ts",
       "default": "./dist/agent/aiSdk.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp/index.d.ts",
+      "default": "./dist/mcp/index.js"
     }
   },
   "scripts": {
@@ -166,6 +173,9 @@
       ],
       "agent/ai-sdk": [
         "dist/agent/aiSdk.d.ts"
+      ],
+      "mcp": [
+        "dist/mcp/index.d.ts"
       ]
     }
   },
