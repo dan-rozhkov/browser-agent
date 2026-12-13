@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.13](https://github.com/dan-rozhkov/browser-agent/compare/v0.4.12...v0.4.13) (2026-12-13)
+
+
+### Features
+
+* agent steps in tests, MCP server and explore CLI ([1e80892](https://github.com/dan-rozhkov/browser-agent/commit/1e8089269e42bcf8714e7c59341be23fb26d27bd))
+* **explore:** add browser-agent-explore, a diff-driven exploratory QA CLI ([db51020](https://github.com/dan-rozhkov/browser-agent/commit/db51020a31da500d709185877cbc34ef374ef2be))
+* **mcp:** add a stdio MCP server with a live browser for coding agents ([f778b88](https://github.com/dan-rozhkov/browser-agent/commit/f778b88775483123c072583fc7f39218934a05a1))
+* **test:** add the /test entry for agent steps in Playwright tests ([e7eb142](https://github.com/dan-rozhkov/browser-agent/commit/e7eb142ff3a2bde37e2c5d5ffd3819b1fcca070e))
+
+
+### Bug Fixes
+
+* **controller:** resolve a text target that matches a label to its control ([a46518c](https://github.com/dan-rozhkov/browser-agent/commit/a46518cd8f7c0b4617d053e4f533b7761102b911))
+* **explore:** no pass for a stopped or unproven run, safe --out cleanup, redacted app URL ([f527a76](https://github.com/dan-rozhkov/browser-agent/commit/f527a76150c86529e8b1ed422cc0a5ee591676b0))
+* **explore:** turn structured outputs on in modelFromEnv ([e66698e](https://github.com/dan-rozhkov/browser-agent/commit/e66698e9d7f0724d8c051953520972caa830d904))
+* **mcp:** refuse a symlink at the output path and strip URL userinfo from results ([c154f8c](https://github.com/dan-rozhkov/browser-agent/commit/c154f8c7015ddcf0c6e2d79ed53e14fe8068a923))
+* **test:** accept the STEP DONE marker anywhere in the answer ([3b1428b](https://github.com/dan-rozhkov/browser-agent/commit/3b1428b31960bb387e133330b76da3c0439e9d2b))
+* **test:** cache only agent steps that replay what the live run proved ([01289e0](https://github.com/dan-rozhkov/browser-agent/commit/01289e0011dcaa89187e5f934dba1fde6e71743b))
+* **test:** mark a browse_act that opened a tab as a popup gap in the repro ([dfc4896](https://github.com/dan-rozhkov/browser-agent/commit/dfc48966fee309fd4e8f3afce20365d4d490936c))
+
 ## [0.4.12](https://github.com/dan-rozhkov/browser-agent/compare/v0.4.11...v0.4.12) (2026-12-02)
 
 
