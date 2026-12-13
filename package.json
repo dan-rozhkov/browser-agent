@@ -77,6 +77,10 @@
     "./agent/ai-sdk": {
       "types": "./dist/agent/aiSdk.d.ts",
       "default": "./dist/agent/aiSdk.js"
+    },
+    "./test": {
+      "types": "./dist/test/index.d.ts",
+      "default": "./dist/test/index.js"
     }
   },
   "scripts": {
@@ -166,6 +170,9 @@
       ],
       "agent/ai-sdk": [
         "dist/agent/aiSdk.d.ts"
+      ],
+      "test": [
+        "dist/test/index.d.ts"
       ]
     }
   },

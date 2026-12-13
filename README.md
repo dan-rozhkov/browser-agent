@@ -116,6 +116,7 @@ await close();
 | `@sideform/browser-agent/agent` | the browse agent mode: prompt, tool definitions, limits, session core (zod only, no `ai`) |
 | `@sideform/browser-agent/agent/session` | the light part of `/agent`: limits, result helpers, session core, `singleUseTool`. No zod, no schemas, no descriptions: use it in a browser bundle |
 | `@sideform/browser-agent/agent/ai-sdk` | `runBrowseAgent` (peer: `ai`) |
+| `@sideform/browser-agent/test` | `createAgentTester`, `fileStepCache`: agent steps in a Playwright-driven test with a committed step cache (Node only, peers: `ai`, `playwright-core`) |
 
 **Name collisions at the root.** Two names exist in more than one layer.
 The root barrel exports the controller's `MAX_SNAPSHOT_ELEMENTS` (both are
@@ -780,6 +781,76 @@ Every `qa_assert` check becomes an `expect`, passing or failing. A check that fa
 Secret text becomes `process.env.QA_SECRET_<n>`; cookies and storage are not exported. Network mocks become
 `page.route` and the emulation becomes `test.use`. The renderer checks every field it reads, so a hand-edited trace
 gives gaps and never broken code.
+
+## Agent steps in tests (`/test`)
+
+Natural-language steps in a test that drives its own Playwright page (Vitest + `playwright-core`, or any runner).
+A verified step is stored in a committed cache and replays with Playwright, without a model call, in CI too.
+Design: `docs/specs/2026-12-13-agent-test-steps-design.md`.
+
+```ts
+import { chromium } from "playwright-core";
+import { createAgentTester, fileStepCache } from "@sideform/browser-agent/test";
+
+const cache = fileStepCache(".browser-agent/cache");      // commit this directory
+const page = await (await chromium.launch()).newPage();
+await page.goto("http://localhost:5173");                  // deterministic steps stay plain Playwright
+
+const agent = createAgentTester({
+  page,                                                    // the agent drives THIS page (same context, same state)
+  model,                                                   // optional: only live steps need it
+  cache,
+  scope: "tests/todos.test.ts > todos > adds a todo",      // stable id of the test; one cache file per scope
+});
+await agent.act("add a todo called {item}", { params: { item: "milk" } });
+await agent.assert("the list shows milk");                 // throws AgentAssertionError when false
+const count = await agent.extract("how many todos are listed?");   // always live
+```
+
+- **`act(instruction)`**: live, `runBrowseAgent` runs one test step (do exactly the step, nothing more) and is
+  recorded with `trace: { repro: true }`. Status `done` is success; anything else, or an answer that starts with
+  `STEP FAILED`, throws `AgentStepError`. The replayable actions of the run (goto, click, fill, select, press, hover,
+  back, forward, reload, viewport) are cached, unless a step was a gap (iframe, upload, tabs...), held a secret, or
+  nothing replayable ran. Replay runs the actions with Playwright, the locators resolved as in the Playwright export
+  (`getByRole` with an exact name, `getByTestId`, `getByLabel` exact...), 5 s per action (`replayTimeoutMs`).
+- **`assert(claim)`**: live, a QA run (`qa`, with `judge` when given) checks the claim without changing the page.
+  `passed` passes; anything else throws `AgentAssertionError` with the reason or the outcome. It is cached only when
+  the outcome is `passed`, every `qa_assert` check of the run passed and is deterministic (`text`, `element`,
+  `value`, `count`, `url`, with a selector or a recorded locator), and the run did not act on the page. Otherwise the
+  assert runs live every time. Replay polls the cached checks for up to 5 s, like `expect`.
+- **`extract(question)`**: always live, never cached; it throws in `replay` mode. Returns the answer text.
+- **Modes** (`mode`, else env `BROWSER_AGENT_CACHE`): `auto` (default) replays a cached step and runs live when there
+  is no entry or the replay fails (the live result decides, and re-records or removes the entry); `replay` never calls
+  a model: a missing entry throws `AgentStepError`, a failed act replay throws `AgentStepError` naming the action, a
+  failed assert replay throws `AgentAssertionError` naming the check; `live` (env `off` or `live`) never reads the
+  cache and always writes it.
+- **Keys**: sha256 of the kind, the instruction template and the params (sorted JSON), plus `#<n>`, the ordinal of
+  the same key in the test, so a repeated step has its own entry. `{name}` placeholders are filled from `params`.
+- **No model**: a step that has to run live throws `AgentStepError` "no model: set OPENROUTER_API_KEY or BROWSER_AGENT_API_KEY ...". The host builds the model (the package does not read keys here).
+- **Messages** never hold base64, data URLs or the values of secret-named params (`password`, `token`, `code`...).
+- `onTrace(trace, step)` gets the run trace of each live step (with frames). `steps` lists every step with its
+  source (`replay` or `live`), time and result.
+- A failed replay in `auto` may have run part of its actions before the live run starts; the live agent sees that page.
+
+Cache file (`<dir>/<scope slug>-<sha256(scope)[:10]>.json`, written after every change, sorted keys, no timestamps):
+
+```json
+{
+  "format": "sideform.agent-steps",
+  "version": 1,
+  "scope": "tests/todos.test.ts > todos > adds a todo",
+  "steps": {
+    "<sha256>#0": { "kind": "act", "instruction": "add a todo called {item}", "actions": [
+      { "op": "fill", "locator": { "kind": "label", "value": "New todo" }, "text": "milk" },
+      { "op": "click", "locator": { "kind": "role", "role": "button", "name": "Add" } } ] },
+    "<sha256>#0": { "kind": "assert", "instruction": "the list shows milk", "checks": [
+      { "check": { "type": "text", "text": "milk" } } ] }
+  }
+}
+```
+
+Commit the files your tests record; delete a file to re-record its test. `StepCache` (`get`, `set`, `delete`,
+`flush`) is the interface for another store.
 
 ## Page fixtures
 
