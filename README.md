@@ -808,26 +808,39 @@ const count = await agent.extract("how many todos are listed?");   // always liv
 ```
 
 - **`act(instruction)`**: live, `runBrowseAgent` runs one test step (do exactly the step, nothing more) and is
-  recorded with `trace: { repro: true }`. Status `done` is success; anything else, or an answer that starts with
-  `STEP FAILED`, throws `AgentStepError`. The replayable actions of the run (goto, click, fill, select, press, hover,
-  back, forward, reload, viewport) are cached, unless a step was a gap (iframe, upload, tabs...), held a secret, or
-  nothing replayable ran. Replay runs the actions with Playwright, the locators resolved as in the Playwright export
-  (`getByRole` with an exact name, `getByTestId`, `getByLabel` exact...), 5 s per action (`replayTimeoutMs`).
+  recorded with `trace: { repro: true }`. Success is status `done` and an answer that starts with `STEP DONE`; any
+  other status or answer (`STEP FAILED: <why>` included) throws `AgentStepError` and caches nothing. The replayable
+  actions of the run (goto, click, fill, select, press, hover, back, forward, reload, viewport) are cached, unless a
+  step was a gap (iframe, upload, tabs, a click that opened a popup...), any field of an action (URL, text, value,
+  key, locator) holds a secret, the step left the agent on another tab, or nothing replayable ran. A goto to the
+  page's own origin is stored as path, query and hash and replays against the page's origin when the step starts, so
+  the cache survives the app moving to another port. Replay runs the actions with Playwright, the locators resolved
+  as in the Playwright export (`getByRole` with an exact name, `getByTestId`, `getByLabel` exact...), 5 s per action
+  (`replayTimeoutMs`).
 - **`assert(claim)`**: live, a QA run (`qa`, with `judge` when given) checks the claim without changing the page.
   `passed` passes; anything else throws `AgentAssertionError` with the reason or the outcome. It is cached only when
   the outcome is `passed`, every `qa_assert` check of the run passed and is deterministic (`text`, `element`,
-  `value`, `count`, `url`, with a selector or a recorded locator), and the run did not act on the page. Otherwise the
-  assert runs live every time. Replay polls the cached checks for up to 5 s, like `expect`.
+  `value`, `count`, `url`, with a selector or a recorded locator), no check holds a secret param value, the run did
+  not act on the page, the run did not read the page (snapshot, read, screenshot, find images) after its last
+  `qa_assert`, and the model (`judge` when given, else `model`) answers that the checks, all true, prove the claim on
+  their own (`{ covers, reason }`; a failed question counts as no). A pass needs no checks, so without this a weak
+  check (the text "milk" for "milk, eggs and bread") would replay green after a regression. Otherwise the assert runs
+  live every time. Replay polls the cached checks for up to 5 s, like `expect`.
 - **`extract(question)`**: always live, never cached; it throws in `replay` mode. Returns the answer text.
 - **Modes** (`mode`, else env `BROWSER_AGENT_CACHE`): `auto` (default) replays a cached step and runs live when there
   is no entry or the replay fails (the live result decides, and re-records or removes the entry); `replay` never calls
   a model: a missing entry throws `AgentStepError`, a failed act replay throws `AgentStepError` naming the action, a
   failed assert replay throws `AgentAssertionError` naming the check; `live` (env `off` or `live`) never reads the
-  cache and always writes it.
+  cache and always writes it. In `auto` without a model, a failed replay throws the replay error the same way (with a
+  note that a model would re-run the step live), not the no-model error.
 - **Keys**: sha256 of the kind, the instruction template and the params (sorted JSON), plus `#<n>`, the ordinal of
   the same key in the test, so a repeated step has its own entry. `{name}` placeholders are filled from `params`.
 - **No model**: a step that has to run live throws `AgentStepError` "no model: set OPENROUTER_API_KEY or BROWSER_AGENT_API_KEY ...". The host builds the model (the package does not read keys here).
 - **Messages** never hold base64, data URLs or the values of secret-named params (`password`, `token`, `code`...).
+- **Dialogs**: during a live step the agent's tab accepts alerts and dismisses confirms and prompts. After the step
+  those listeners are taken off the test's page, so its own `page.on("dialog")` (or Playwright's default) decides.
+- **Several processes**: `flush` reads the scope file again and applies only its own sets and deletes, with a random
+  temp file name, so workers that record the same scope one after the other keep each other's entries.
 - `onTrace(trace, step)` gets the run trace of each live step (with frames). `steps` lists every step with its
   source (`replay` or `live`), time and result.
 - A failed replay in `auto` may have run part of its actions before the live run starts; the live agent sees that page.

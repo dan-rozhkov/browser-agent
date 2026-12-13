@@ -1,6 +1,6 @@
 // The per-step cache of `@sideform/browser-agent/test`
 // (docs/specs/2026-12-13-agent-test-steps-design.md, "Cache"). Node only.
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { QaCheck } from "../shared/qaTypes.js";
@@ -77,29 +77,42 @@ function isEntry(v: unknown): v is StepCacheEntry {
 /**
  * A cache of one JSON file per scope in `dir` (see `StepCacheFile`). A file is read on the first `get` of its scope;
  * a missing, unreadable or foreign file counts as empty and is replaced on the next write. `flush` writes the changed
- * scopes only (temp file + rename), with sorted keys, so an unchanged cache gives no diff.
+ * scopes only (temp file with a random name + rename), with sorted keys, so an unchanged cache gives no diff. Before it
+ * writes a scope, `flush` reads the file again and applies only this cache's own changes (sets and deletes) to it, so
+ * two processes that record steps of the same scope one after the other keep each other's entries. (Two flushes at the
+ * very same moment can still race: the last rename wins.)
  */
 export function fileStepCache(dir: string): StepCache {
   const scopes = new Map<string, Promise<Map<string, StepCacheEntry>>>();
-  const dirty = new Set<string>();
+  /** Per scope: the changes since the last flush (`null` = deleted). */
+  const pending = new Map<string, Map<string, StepCacheEntry | null>>();
+  const read = async (scope: string): Promise<Map<string, StepCacheEntry>> => {
+    const map = new Map<string, StepCacheEntry>();
+    try {
+      const raw = JSON.parse(await readFile(join(dir, scopeFileName(scope)), "utf8")) as Partial<StepCacheFile>;
+      if (raw.format === AGENT_STEP_CACHE_FORMAT && raw.version === AGENT_STEP_CACHE_VERSION && raw.scope === scope && raw.steps && typeof raw.steps === "object") {
+        for (const [k, v] of Object.entries(raw.steps)) if (isEntry(v)) map.set(k, v);
+      }
+    } catch {
+      // Missing or unreadable: empty.
+    }
+    return map;
+  };
   const load = (scope: string): Promise<Map<string, StepCacheEntry>> => {
     let p = scopes.get(scope);
     if (!p) {
-      p = (async () => {
-        const map = new Map<string, StepCacheEntry>();
-        try {
-          const raw = JSON.parse(await readFile(join(dir, scopeFileName(scope)), "utf8")) as Partial<StepCacheFile>;
-          if (raw.format === AGENT_STEP_CACHE_FORMAT && raw.version === AGENT_STEP_CACHE_VERSION && raw.scope === scope && raw.steps && typeof raw.steps === "object") {
-            for (const [k, v] of Object.entries(raw.steps)) if (isEntry(v)) map.set(k, v);
-          }
-        } catch {
-          // Missing or unreadable: empty.
-        }
-        return map;
-      })();
+      p = read(scope);
       scopes.set(scope, p);
     }
     return p;
+  };
+  const changesOf = (scope: string): Map<string, StepCacheEntry | null> => {
+    let c = pending.get(scope);
+    if (!c) {
+      c = new Map();
+      pending.set(scope, c);
+    }
+    return c;
   };
   return {
     async get(scope, key) {
@@ -109,19 +122,27 @@ export function fileStepCache(dir: string): StepCache {
       const map = await load(scope);
       if (stableJson(map.get(key)) === stableJson(entry)) return;
       map.set(key, entry);
-      dirty.add(scope);
+      changesOf(scope).set(key, entry);
     },
     async delete(scope, key) {
       const map = await load(scope);
-      if (map.delete(key)) dirty.add(scope);
+      if (map.delete(key)) changesOf(scope).set(key, null);
     },
     async flush() {
-      const todo = [...dirty];
-      dirty.clear();
+      const todo = [...pending];
+      pending.clear();
       if (todo.length === 0) return;
       await mkdir(dir, { recursive: true });
-      for (const scope of todo) {
-        const map = await load(scope);
+      for (const [scope, changes] of todo) {
+        // What another process wrote since this cache read the file stays; this cache's own changes go on top.
+        const map = await read(scope);
+        for (const [k, v] of changes) {
+          if (v === null) map.delete(k);
+          else map.set(k, v);
+        }
+        // The entries other processes wrote become visible here too.
+        const mem = await load(scope);
+        for (const [k, v] of map) if (!mem.has(k) && !pending.get(scope)?.has(k)) mem.set(k, v);
         const file = join(dir, scopeFileName(scope));
         if (map.size === 0) {
           await rm(file, { force: true });
@@ -130,7 +151,7 @@ export function fileStepCache(dir: string): StepCache {
         const steps: Record<string, StepCacheEntry> = {};
         for (const k of [...map.keys()].sort()) steps[k] = map.get(k)!;
         const body: StepCacheFile = { format: AGENT_STEP_CACHE_FORMAT, version: AGENT_STEP_CACHE_VERSION, scope, steps };
-        const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+        const tmp = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
         await writeFile(tmp, `${JSON.stringify(body, null, 2)}\n`, "utf8");
         await rename(tmp, file);
       }

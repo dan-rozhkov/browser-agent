@@ -61,12 +61,14 @@ export async function startTodoServer(): Promise<{ base: string; server: Server 
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://x");
     const button = url.searchParams.get("v") === "2" ? "Create" : "Add";
+    const popup = url.searchParams.get("popup") === "1" ? `<a href="/?v=2" target="_blank">Open help</a>` : "";
     const items = (url.searchParams.get("items") ?? "").split(",").filter((s) => s !== "");
     res.setHeader("content-type", "text/html");
     res.end(`<!doctype html><html><head><title>Todos</title></head><body>
 <h1>Todos</h1>
 <label for="new">New todo</label> <input id="new">
 <button id="add" type="button">${button}</button>
+${popup}
 <ul id="list">${items.map((i) => `<li>${i}</li>`).join("")}</ul>
 <script>
 document.getElementById("add").addEventListener("click", () => {
@@ -91,14 +93,34 @@ const usage = {
 /** One scripted turn: a tool call, or the final text. */
 export type Turn = { tool: string; input: unknown } | { text: string };
 
+/** The marker of the tester's coverage question (asked before an `assert` is cached). */
+export const COVERAGE_QUESTION = "Do these deterministic checks, all true, prove the claim on their own?";
+
+/** True when a model request is the coverage question. */
+export const isCoverageRequest = (options: { prompt?: unknown }): boolean => JSON.stringify(options.prompt ?? "").includes(COVERAGE_QUESTION);
+
+/** The JSON answer of the coverage question. */
+export const coverageAnswer = (covers: boolean) =>
+  ({
+    finishReason: { unified: "stop", raw: "stop" },
+    usage,
+    warnings: [],
+    content: [{ type: "text", text: JSON.stringify({ covers, reason: covers ? "The checks prove it." : "The checks are weaker than the claim." }) }],
+  }) as never;
+
 /**
  * A model that plays `script(goal)` turn by turn in each run: the turn index is the number of tool results in the
- * prompt. `goal` is the user message of the run. `calls.n` counts requests.
+ * prompt. `goal` is the user message of the run. `calls.n` counts requests (`calls.coverage` the coverage questions,
+ * which it answers with `covers`, default true).
  */
-export function scriptedModel(script: (goal: string) => Turn[]): { model: MockLanguageModelV3; calls: { n: number } } {
-  const calls = { n: 0 };
+export function scriptedModel(script: (goal: string) => Turn[], o: { covers?: boolean } = {}): { model: MockLanguageModelV3; calls: { n: number; coverage: number } } {
+  const calls = { n: 0, coverage: 0 };
   const model = new MockLanguageModelV3({
     doGenerate: async (options: { prompt?: unknown }) => {
+      if (isCoverageRequest(options)) {
+        calls.coverage++;
+        return coverageAnswer(o.covers ?? true);
+      }
       calls.n++;
       const msgs = options.prompt as { role: string; content: unknown }[];
       const user = msgs.find((m) => m.role === "user");

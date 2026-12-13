@@ -7,7 +7,8 @@ import type { Server } from "node:http";
 import type { BrowserContext, Page } from "playwright-core";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AgentAssertionError, AgentStepError, createAgentTester, fileStepCache, scopeFileName, stepHash, type StepCacheFile } from "../../src/test/index.js";
-import { launchChromium, scriptedModel, startTodoServer, throwingModel, type Turn } from "./helpers.js";
+import { MockLanguageModelV3 } from "ai/test";
+import { coverageAnswer, isCoverageRequest, launchChromium, scriptedModel, startTodoServer, throwingModel, type Turn } from "./helpers.js";
 
 const browser = await launchChromium();
 const SCOPE = "tests/todos.test.ts > todos > adds a todo";
@@ -223,6 +224,143 @@ describe.skipIf(!browser)("createAgentTester (real Chromium)", () => {
     expect(await t.extract("which items are listed?")).toBe("milk, bread");
     const r = createAgentTester({ page, model, cache: fileStepCache(dir), scope: SCOPE, mode: "replay" });
     await expect(r.extract("which items are listed?")).rejects.toThrow(/cannot run in mode replay/);
+  });
+
+  it("assert: weak checks the model says do not prove the claim are not cached", async () => {
+    await page.goto(`${base}/?items=milk`);
+    // The agent judged from one weak check: "milk" for "milk, eggs and bread".
+    const weak = scriptedModel(assertScript("milk", true), { covers: false });
+    await createAgentTester({ page, model: weak.model, cache: fileStepCache(dir), scope: SCOPE }).assert("the list shows milk, eggs and bread");
+    expect(weak.calls.coverage).toBe(1);
+    expect(await readdir(dir)).toEqual([]);
+
+    // A coverage question that fails counts as "does not cover".
+    let asked = 0;
+    const broken = scriptedModel(assertScript("milk", true));
+    const failing = new MockLanguageModelV3({
+      doGenerate: async (options: { prompt?: unknown }) => {
+        if (isCoverageRequest(options)) {
+          asked++;
+          throw new Error("provider down");
+        }
+        return broken.model.doGenerate(options as never);
+      },
+    });
+    await createAgentTester({ page, model: failing, cache: fileStepCache(dir), scope: SCOPE }).assert("the list shows milk");
+    expect(asked).toBe(1);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("assert: the coverage question goes to the judge model when one is given", async () => {
+    await page.goto(`${base}/?items=milk`);
+    const main = scriptedModel(assertScript("milk", true), { covers: false });
+    let judged = 0;
+    const judge = new MockLanguageModelV3({
+      doGenerate: async (options: { prompt?: unknown }) => {
+        if (isCoverageRequest(options)) {
+          judged++;
+          return coverageAnswer(true);
+        }
+        return {
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } },
+          warnings: [],
+          content: [{ type: "text", text: JSON.stringify({ verdict: "pass", reason: "The list shows milk." }) }],
+        } as never;
+      },
+    });
+    await createAgentTester({ page, model: main.model, judge, cache: fileStepCache(dir), scope: SCOPE }).assert("the list shows milk");
+    expect(judged).toBe(1);
+    expect(main.calls.coverage).toBe(0);
+    expect(Object.keys((await readCache()).steps)).toHaveLength(1);
+  });
+
+  it("assert: a run that read the page after its last check is not cached", async () => {
+    await page.goto(`${base}/?items=milk`);
+    const { model, calls } = scriptedModel(() => [
+      { tool: "qa_assert", input: { checks: [{ type: "url", contains: "127.0.0.1" }] } },
+      { tool: "browse_read", input: {} },
+      { tool: "qa_verdict", input: { verdict: "pass", reason: "The page shows milk." } },
+    ]);
+    await createAgentTester({ page, model, cache: fileStepCache(dir), scope: SCOPE }).assert("the list shows milk");
+    expect(calls.coverage).toBe(0);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("assert: a check that holds a secret param value is not cached", async () => {
+    await page.goto(`${base}/?items=tok-998877`);
+    const { model } = scriptedModel(assertScript("tok-998877", true));
+    await createAgentTester({ page, model, cache: fileStepCache(dir), scope: SCOPE }).assert("the list shows {token}", { params: { token: "tok-998877" } });
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("act: a click that opened a popup is not cached", async () => {
+    await page.goto(`${base}/?popup=1`);
+    const { model } = scriptedModel(() => [{ tool: "browse_act", input: { action: "click", target: "Open help" } }, { text: "STEP DONE: opened." }]);
+    const t = createAgentTester({ page, model, cache: fileStepCache(dir), scope: SCOPE });
+    await t.act("open the help");
+    expect(context.pages()).toHaveLength(2);
+    expect(t.steps[0]).toMatchObject({ source: "live", ok: true });
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("act: an answer that does not start with STEP DONE fails the step and is not cached", async () => {
+    const { model } = scriptedModel(() => [
+      { tool: "browse_act", input: { action: "type", target: "#new", text: "milk" } },
+      { text: "I typed it but could not find the button." },
+    ]);
+    const t = createAgentTester({ page, model, cache: fileStepCache(dir), scope: SCOPE });
+    const err = await t.act("add milk").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AgentStepError);
+    expect((err as Error).message).toMatch(/does not start with STEP DONE/);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it("auto without a model: a failed replay throws the replay error, not the no-model error", async () => {
+    const rec = scriptedModel((goal) => (goal.includes("Check this claim") ? assertScript("milk", true)() : addScript()(goal)));
+    const first = createAgentTester({ page, model: rec.model, cache: fileStepCache(dir), scope: SCOPE });
+    await first.act("add milk");
+    await first.assert("the list shows milk");
+
+    await page.goto(`${base}/?v=2`);
+    const t = createAgentTester({ page, cache: fileStepCache(dir), scope: SCOPE, mode: "auto", replayTimeoutMs: 300 });
+    const actErr = await t.act("add milk").catch((e: unknown) => e);
+    expect(actErr).toBeInstanceOf(AgentStepError);
+    expect((actErr as Error).message).toMatch(/replay failed: action 2 \(click button "Add"\) failed/);
+    expect((actErr as Error).message).toMatch(/No model to re-run the step live/);
+    const assertErr = await t.assert("the list shows milk").catch((e: unknown) => e);
+    expect(assertErr).toBeInstanceOf(AgentAssertionError);
+    expect((assertErr as Error).message).toMatch(/check 1 \(text "milk"\) failed/);
+    expect(t.steps.map((s) => `${s.source}:${s.ok}`)).toEqual(["replay:false", "replay:false"]);
+  });
+
+  it("a cached goto on the app's origin replays on the app's current origin", async () => {
+    const { model } = scriptedModel(() => [{ tool: "browse_open", input: { url: `${base}/?items=milk` } }, { text: "STEP DONE: opened." }]);
+    await createAgentTester({ page, model, cache: fileStepCache(dir), scope: SCOPE }).act("open the list with milk");
+    const entry = (await readCache()).steps[`${stepHash("act", "open the list with milk")}#0`] as { actions: { op: string; url?: string }[] };
+    expect(entry.actions).toEqual([{ op: "goto", url: "/?items=milk" }]);
+
+    // The app now runs on another port.
+    const other = await startTodoServer();
+    try {
+      await page.goto(other.base);
+      const t = createAgentTester({ page, model: throwingModel(), cache: fileStepCache(dir), scope: SCOPE, mode: "replay" });
+      await t.act("open the list with milk");
+      expect(page.url()).toBe(`${other.base}/?items=milk`);
+      expect(await listItems(page)).toEqual(["milk"]);
+    } finally {
+      other.server.close();
+    }
+  });
+
+  it("after a live step the page's dialog listeners are as the test left them", async () => {
+    const before = (page as unknown as { listeners(e: string): unknown[] }).listeners("dialog").length;
+    const { model } = scriptedModel(addScript());
+    await createAgentTester({ page, model, scope: SCOPE }).act("add milk");
+    expect((page as unknown as { listeners(e: string): unknown[] }).listeners("dialog")).toHaveLength(before);
+    // The test's own handler decides the dialog: nothing dismisses it first.
+    page.once("dialog", (d) => void d.accept());
+    expect(await page.evaluate(() => confirm("sure?"))).toBe(true);
   });
 
   it("onTrace gets the trace of each live step", async () => {

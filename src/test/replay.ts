@@ -75,8 +75,17 @@ export function isReplayableAction(a: BrowseTraceReproAction): boolean {
   }
 }
 
-/** Runs cached actions in order. Stops at the first failure and names it. */
+/** True for a goto URL stored relative to the page's origin (a path, not `//host`). */
+export function isOriginRelative(url: string): boolean {
+  return url.startsWith("/") && !url.startsWith("//");
+}
+
+/**
+ * Runs cached actions in order. Stops at the first failure and names it. A goto stored as a path (same origin as the
+ * page when the step was recorded) resolves against the page's URL when the replay starts.
+ */
 export async function replayActions(page: Page, actions: BrowseTraceReproAction[], timeoutMs = REPLAY_TIMEOUT_MS): Promise<{ ok: true } | { ok: false; error: string }> {
+  const base = page.url();
   for (let i = 0; i < actions.length; i++) {
     const a = actions[i]!;
     try {
@@ -84,7 +93,7 @@ export async function replayActions(page: Page, actions: BrowseTraceReproAction[
       const loc = () => resolveLocator(page, a.locator!);
       switch (a.op) {
         case "goto":
-          await page.goto(a.url!, { timeout: timeoutMs });
+          await page.goto(isOriginRelative(a.url!) ? new URL(a.url!, base).href : a.url!, { timeout: timeoutMs });
           break;
         case "click":
           await loc().click({ timeout: timeoutMs });

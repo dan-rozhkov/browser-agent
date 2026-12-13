@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fileStepCache, scopeFileName, stepHash } from "../../src/test/cache.js";
 import { actCacheOf, assertCacheOf, fillInstruction, safeMessage } from "../../src/test/tester.js";
 import type { BrowseTrace } from "../../src/shared/trace.js";
@@ -59,10 +59,43 @@ describe("fileStepCache", () => {
     await writeFile(join(dir, scopeFileName("t")), JSON.stringify({ format: "other", steps: { "k#0": {} } }));
     expect(await fileStepCache(dir).get("t", "k#0")).toBeUndefined();
   });
+
+  it("flush keeps the entries another cache wrote to the same scope, and applies only its own deletes", async () => {
+    const a = fileStepCache(dir);
+    const b = fileStepCache(dir);
+    // Both read the (empty) scope before either writes, like two test processes.
+    expect(await a.get("s", "x#0")).toBeUndefined();
+    expect(await b.get("s", "y#0")).toBeUndefined();
+    await a.set("s", "a#0", { kind: "act", instruction: "a", actions: [{ op: "reload" }] });
+    await a.set("s", "gone#0", { kind: "act", instruction: "gone", actions: [{ op: "reload" }] });
+    await a.flush();
+    await b.set("s", "b#0", { kind: "act", instruction: "b", actions: [{ op: "reload" }] });
+    await b.flush();
+    const read = async () => Object.keys(JSON.parse(await readFile(join(dir, scopeFileName("s")), "utf8")).steps);
+    expect(await read()).toEqual(["a#0", "b#0", "gone#0"]);
+    expect(await b.get("s", "a#0")).toEqual({ kind: "act", instruction: "a", actions: [{ op: "reload" }] });
+    await a.delete("s", "gone#0");
+    await a.flush();
+    expect(await read()).toEqual(["a#0", "b#0"]);
+  });
+
+  it("two flushes of the same scope at the same millisecond do not share a temp file", async () => {
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
+    try {
+      const a = fileStepCache(dir);
+      const b = fileStepCache(dir);
+      await a.set("s", "a#0", { kind: "act", instruction: "a", actions: [{ op: "reload" }] });
+      await b.set("s", "b#0", { kind: "act", instruction: "b", actions: [{ op: "reload" }] });
+      await expect(Promise.all([a.flush(), b.flush()])).resolves.toBeDefined();
+      expect((await readdir(dir)).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      now.mockRestore();
+    }
+  });
 });
 
-const trace = (repro: unknown[][]): BrowseTrace =>
-  ({ steps: repro.map((r, i) => ({ index: i, tool: "browse_act", args: {}, startedAt: 0, endedAt: 0, ok: true, repro: r })) }) as unknown as BrowseTrace;
+const trace = (repro: unknown[][], tools: string[] = []): BrowseTrace =>
+  ({ steps: repro.map((r, i) => ({ index: i, tool: tools[i] ?? "browse_act", args: {}, startedAt: 0, endedAt: 0, ok: true, repro: r })) }) as unknown as BrowseTrace;
 
 describe("what gets cached", () => {
   const button = { kind: "role", role: "button", name: "Add" };
@@ -83,6 +116,40 @@ describe("what gets cached", () => {
     expect(assertCacheOf(trace([[{ op: "expect", check: { type: "no_console_errors" }, passed: true }]]))).toEqual({ skip: expect.any(String) });
     expect(assertCacheOf(trace([[{ op: "click", locator: button }], [ok]]))).toEqual({ skip: expect.stringContaining("click") });
     expect(assertCacheOf(trace([]))).toEqual({ skip: expect.stringContaining("no check") });
+  });
+  it("act: a secret param value in any field of an action skips the cache", () => {
+    const secret = "s3cr3t-tok";
+    expect(actCacheOf(trace([[{ op: "goto", url: `http://app.test/reset?t=${secret}` }]]), [secret])).toEqual({ skip: expect.stringContaining("secret") });
+    expect(actCacheOf(trace([[{ op: "select", locator: button, value: secret }]]), [secret])).toEqual({ skip: expect.stringContaining("secret") });
+    expect(actCacheOf(trace([[{ op: "press", key: secret }]]), [secret])).toEqual({ skip: expect.stringContaining("secret") });
+    expect(actCacheOf(trace([[{ op: "click", locator: { kind: "role", role: "button", name: `Use ${secret}` } }]]), [secret])).toEqual({ skip: expect.stringContaining("secret") });
+    expect(actCacheOf(trace([[{ op: "click", locator: { kind: "testid", value: secret } }]]), [secret])).toEqual({ skip: expect.stringContaining("secret") });
+    expect(actCacheOf(trace([[{ op: "click", locator: button }]]), [secret])).toEqual({ actions: [{ op: "click", locator: button }] });
+  });
+  it("act: a goto to the page's origin is stored as a path; another origin stays absolute", () => {
+    const origin = "http://127.0.0.1:5173";
+    expect(actCacheOf(trace([[{ op: "goto", url: `${origin}/todos?f=1#top` }]]), [], origin)).toEqual({ actions: [{ op: "goto", url: "/todos?f=1#top" }] });
+    expect(actCacheOf(trace([[{ op: "goto", url: "http://127.0.0.1:9999/x" }]]), [], origin)).toEqual({ actions: [{ op: "goto", url: "http://127.0.0.1:9999/x" }] });
+    expect(actCacheOf(trace([[{ op: "goto", url: `${origin}/x` }]]))).toEqual({ actions: [{ op: "goto", url: `${origin}/x` }] });
+  });
+  it("assert: a secret param value in a check or its locator skips the cache", () => {
+    const secret = "s3cr3t-tok";
+    const exp = (check: unknown, extra: object = {}) => ({ op: "expect", check, passed: true, ...extra });
+    expect(assertCacheOf(trace([[exp({ type: "text", text: `token ${secret}` })]]), [secret])).toEqual({ skip: expect.stringContaining("secret") });
+    expect(assertCacheOf(trace([[exp({ type: "value", selector: "#t", equals: secret })]]), [secret])).toEqual({ skip: expect.stringContaining("secret") });
+    expect(assertCacheOf(trace([[exp({ type: "url", contains: secret })]]), [secret])).toEqual({ skip: expect.stringContaining("secret") });
+    expect(assertCacheOf(trace([[exp({ type: "element", index: 2, state: "visible" }, { checkLocator: { kind: "text", value: secret } })]]), [secret])).toEqual({
+      skip: expect.stringContaining("secret"),
+    });
+    expect(assertCacheOf(trace([[exp({ type: "text", text: "milk" })]]), [secret])).toEqual({ checks: [{ check: { type: "text", text: "milk" } }] });
+  });
+  it("assert: a run that read the page after its last qa_assert is not cached", () => {
+    const ok = { op: "expect", check: { type: "url", contains: "localhost" }, passed: true };
+    for (const tool of ["browse_snapshot", "browse_read", "browse_screenshot", "browse_find_images"]) {
+      expect(assertCacheOf(trace([[ok], []], ["qa_assert", tool]))).toEqual({ skip: expect.stringContaining("read the page") });
+    }
+    // Reading before the checks is fine.
+    expect(assertCacheOf(trace([[], [ok], []], ["browse_snapshot", "qa_assert", "qa_verdict"]))).toEqual({ checks: [{ check: ok.check }] });
   });
   it("safeMessage drops data URLs, base64 and secret values", () => {
     const m = safeMessage(`saw data:image/png;base64,${"A".repeat(50)} and ${"B".repeat(300)} with pw hunter22`, ["hunter22"]);

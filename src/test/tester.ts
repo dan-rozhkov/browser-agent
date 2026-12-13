@@ -1,6 +1,7 @@
 // Natural-language agent steps in a Playwright-driven test
 // (docs/specs/2026-12-13-agent-test-steps-design.md). Node only.
-import type { LanguageModel } from "ai";
+import { generateText, Output, type LanguageModel } from "ai";
+import { z } from "zod";
 import type { Page } from "playwright-core";
 import { PlaywrightTarget } from "../adapters/playwright.js";
 import { controllerBridge } from "../adapters/controllerBridge.js";
@@ -86,14 +87,22 @@ export class AgentAssertionError extends Error {
 export const NO_MODEL_MESSAGE =
   "no model: set OPENROUTER_API_KEY or BROWSER_AGENT_API_KEY (or pass `model`) to run this step live, or record the cache with a model first and commit it";
 
+/** Added to a failed replay when no model can re-run the step live. */
+const NO_REPLAY_FALLBACK = "No model to re-run the step live: set OPENROUTER_API_KEY or BROWSER_AGENT_API_KEY (or pass `model`), or re-record the cache";
+
 const ACT_SECTION = [
   "You execute ONE step of an automated end-to-end test, in the browser tab that is already open (it is the test's page).",
   "Do exactly this step and nothing more: no extra clicks, no extra typing, no navigation the step does not ask for, no exploring. Do not open a URL unless the step names one. Do not check the result beyond what you need to know the step is done: the test checks it with its own steps.",
   "Start with browse_snapshot to see the page. Prefer one browse_act call (a batch is fine) on elements by index.",
-  "When the step is done, stop calling tools and answer `STEP DONE` and one short sentence. If you cannot do the step (the element is missing, the page is wrong), answer `STEP FAILED:` and say why in one sentence.",
+  "When the step is done, stop calling tools and give an answer that starts with `STEP DONE`, then one short sentence. If you cannot do the step (the element is missing, the page is wrong), give an answer that starts with `STEP FAILED:` and say why in one sentence. Any other answer counts as a failed step.",
 ].join("\n");
 
 const READ_ONLY_SECTION = "This is a step of an automated test. Do not change the page: no clicks that change data, no typing, no navigation. Read the page as it is now.";
+
+/** Tools that read the page: a verdict after one of them (and after the last qa_assert) rests on more than the checks. */
+const PAGE_READ_TOOLS: ReadonlySet<string> = new Set(["browse_snapshot", "browse_read", "browse_screenshot", "browse_find_images"]);
+/** Time limit of the coverage question before an `assert` is cached. */
+const COVERAGE_TIMEOUT_MS = 60_000;
 
 const SECRET_PARAM = /pass|pwd|secret|token|key|otp|pin|code|card|cvv|cvc|ssn/i;
 const MESSAGE_MAX = 1000;
@@ -119,6 +128,24 @@ function secretValues(params?: AgentStepParams): string[] {
     .map(([, v]) => String(v));
 }
 
+/** True when any string in `value` (deep) contains one of `secrets`. */
+function holdsSecret(value: unknown, secrets: string[], depth = 0): boolean {
+  if (secrets.length === 0) return false;
+  if (typeof value === "string") return secrets.some((s) => value.includes(s));
+  if (depth > 20 || !value || typeof value !== "object") return false;
+  return Object.values(value as Record<string, unknown>).some((v) => holdsSecret(v, secrets, depth + 1));
+}
+
+/** The http(s) origin of a URL, or undefined. */
+function httpOrigin(url: string): string | undefined {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** A message safe to throw: no data URLs, no long base64, no secret param values, capped. */
 export function safeMessage(text: string, secrets: string[] = []): string {
   let out = text.replace(/data:[a-z]+\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, "[data]").replace(/[A-Za-z0-9+/=]{200,}/g, "[base64]");
@@ -127,8 +154,12 @@ export function safeMessage(text: string, secrets: string[] = []): string {
   return out.length > MESSAGE_MAX ? `${out.slice(0, MESSAGE_MAX - 3)}...` : out;
 }
 
-/** The replayable actions of a live `act` run, or a reason it cannot be cached. Read-only and check ops are dropped. */
-export function actCacheOf(trace: BrowseTrace | undefined, secrets: string[] = []): { actions: BrowseTraceReproAction[] } | { skip: string } {
+/**
+ * The replayable actions of a live `act` run, or a reason it cannot be cached. Read-only and check ops are dropped.
+ * `origin`: the origin of the test's page when the step started. A goto to that origin is stored as path, query and
+ * hash, and replay resolves it against the page's origin when the replayed step starts (the app may run on another port).
+ */
+export function actCacheOf(trace: BrowseTrace | undefined, secrets: string[] = [], origin?: string): { actions: BrowseTraceReproAction[] } | { skip: string } {
   if (!trace) return { skip: "no trace" };
   if (trace.dropped?.steps) return { skip: "the trace dropped steps" };
   const actions: BrowseTraceReproAction[] = [];
@@ -137,9 +168,13 @@ export function actCacheOf(trace: BrowseTrace | undefined, secrets: string[] = [
       if (a.op === "expect") continue;
       if (a.op === "gap") return { skip: `a step cannot be replayed (${a.gap ?? "gap"})` };
       if (a.secret === true || a.urlRedacted === true) return { skip: "a step holds a secret" };
-      if (typeof a.text === "string" && secrets.some((s) => a.text!.includes(s))) return { skip: "a step holds a secret" };
+      if (holdsSecret(a, secrets)) return { skip: "a step holds a secret" };
       if (!isReplayableAction(a)) return { skip: `a ${a.op} step cannot be replayed` };
       const { note: _note, ...kept } = a;
+      if (kept.op === "goto" && origin && typeof kept.url === "string" && httpOrigin(kept.url) === origin) {
+        const u = new URL(kept.url);
+        kept.url = `${u.pathname}${u.search}${u.hash}`;
+      }
       actions.push(kept);
     }
   }
@@ -147,11 +182,22 @@ export function actCacheOf(trace: BrowseTrace | undefined, secrets: string[] = [
   return { actions };
 }
 
-/** The checks of a passed live `assert` run, or a reason it cannot be cached. */
-export function assertCacheOf(trace: BrowseTrace | undefined): { checks: CachedCheck[] } | { skip: string } {
+/**
+ * The checks of a passed live `assert` run, or a reason it cannot be cached. Not cached: a check or locator that holds
+ * a secret value, and a run that read the page (snapshot, read, screenshot, find images) after its last qa_assert,
+ * because then the verdict rests on what the agent read, not only on the checks.
+ */
+export function assertCacheOf(trace: BrowseTrace | undefined, secrets: string[] = []): { checks: CachedCheck[] } | { skip: string } {
   if (!trace) return { skip: "no trace" };
   if (trace.dropped?.steps) return { skip: "the trace dropped steps" };
   const checks: CachedCheck[] = [];
+  let lastAssert = -1;
+  let lastRead = -1;
+  trace.steps.forEach((step, i) => {
+    if (step.tool === "qa_assert") lastAssert = i;
+    else if (PAGE_READ_TOOLS.has(step.tool)) lastRead = i;
+  });
+  if (lastRead > lastAssert) return { skip: "the run read the page after its last check" };
   for (const step of trace.steps) {
     for (const a of step.repro ?? []) {
       if (a.op === "gap") return { skip: `a step cannot be replayed (${a.gap ?? "gap"})` };
@@ -160,11 +206,50 @@ export function assertCacheOf(trace: BrowseTrace | undefined): { checks: CachedC
       if (a.passed !== true || a.error !== undefined || !a.check) return { skip: "a check did not pass" };
       const c: CachedCheck = { check: a.check, ...(a.checkLocator ? { locator: a.checkLocator } : {}) };
       if (!isReplayableCheck(c)) return { skip: `a ${a.check.type} check cannot be replayed` };
+      if (holdsSecret(c, secrets)) return { skip: "a check holds a secret" };
       checks.push(c);
     }
   }
   if (checks.length === 0) return { skip: "the run made no check" };
   return { checks };
+}
+
+const coverageSchema = z.object({
+  covers: z.boolean().describe("true only when the checks, all true, prove every part of the claim on their own."),
+  reason: z.string().describe("One sentence: what the checks prove, or what part of the claim they leave unproven."),
+});
+
+const COVERAGE_SYSTEM = [
+  "You review the cache of an automated end-to-end test.",
+  "An agent checked a claim about a web page and judged it true. Its deterministic checks passed. Later test runs will re-run ONLY these checks, without the agent, and pass the step when they all pass.",
+  "Answer `covers: true` only when the checks, all true, prove the whole claim on their own: every item, number and state the claim names. A check that is weaker than the claim (a URL check for a claim about content, the text \"milk\" for \"milk, eggs and bread\", a count of at least 1 for \"exactly 3\") does not cover it. When in doubt, answer false.",
+].join("\n");
+
+/**
+ * Asks the model whether the cached checks prove the claim on their own. Any failure (no answer, invalid answer,
+ * timeout) counts as `covers: false`.
+ */
+export async function checksCoverClaim(
+  model: LanguageModel,
+  claim: string,
+  checks: CachedCheck[],
+  opts: { providerOptions?: Record<string, Record<string, unknown>>; timeoutMs?: number } = {},
+): Promise<{ covers: boolean; reason: string }> {
+  try {
+    const { output } = await generateText({
+      model,
+      output: Output.object({ schema: coverageSchema }),
+      instructions: COVERAGE_SYSTEM,
+      prompt: `Claim: ${claim}\n\nChecks (JSON, all passed):\n${JSON.stringify(checks, null, 2)}\n\nDo these deterministic checks, all true, prove the claim on their own?`,
+      ...(opts.providerOptions ? { providerOptions: opts.providerOptions as never } : {}),
+      abortSignal: AbortSignal.timeout(opts.timeoutMs ?? COVERAGE_TIMEOUT_MS),
+    });
+    const parsed = coverageSchema.safeParse(output);
+    if (!parsed.success) return { covers: false, reason: "invalid answer" };
+    return parsed.data;
+  } catch (error) {
+    return { covers: false, reason: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 /** Creates the step runner of one test. One tester per test: the ordinal of repeated steps counts per tester. */
@@ -179,17 +264,45 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
   const ordinals = new Map<string, number>();
 
   let bridge: { target: PlaywrightTarget; bridge: BrowserBridge } | undefined;
+  /**
+   * The `dialog` listeners the target put on the test's page (it accepts alerts and dismisses confirms for the agent).
+   * They are on the page only during a live step: `detachDialogs` takes them off after it, so the test's own
+   * dialog handling (or Playwright's default) is as the test left it.
+   */
+  let dialogListeners: ((...args: unknown[]) => void)[] = [];
+  const emitter = page as unknown as { listeners?(event: string): ((...args: unknown[]) => void)[] };
+  const dialogListenersNow = () => (typeof emitter.listeners === "function" ? [...emitter.listeners("dialog")] : []);
+  const ownHandle = async () => {
+    const handles = await bridge!.target.pageHandles();
+    return handles.find((h) => (h.page as unknown as { page?: Page }).page === page);
+  };
   /** The controller over the page's context, made once; the test's page is made current before each live step. */
   const browserFor = async (): Promise<BrowserBridge> => {
     if (!bridge) {
+      const before = dialogListenersNow();
       const target = new PlaywrightTarget(page.context());
       bridge = { target, bridge: controllerBridge(new BrowserController(target, { cursor: false })) };
+      const own = await ownHandle();
+      // The page installs its listeners when its CDP setup is done.
+      await (own?.page as unknown as { ready?: Promise<void> } | undefined)?.ready?.catch(() => {});
+      dialogListeners = dialogListenersNow().filter((f) => !before.includes(f));
+    } else {
+      const now = dialogListenersNow();
+      for (const f of dialogListeners) if (!now.includes(f)) page.on("dialog", f);
     }
-    const handles = await bridge.target.pageHandles();
-    const own = handles.find((h) => (h.page as unknown as { page?: Page }).page === page);
+    const own = await ownHandle();
     if (!own) throw new Error("the test's page is closed or not in its context");
     if (bridge.target.currentPage() !== own.page) await bridge.target.selectPage(own.tabId);
     return bridge.bridge;
+  };
+  const detachDialogs = () => {
+    for (const f of dialogListeners) page.off("dialog", f);
+  };
+  /** True when the test's page is still the agent's current tab (a popup the step opened did not take over). */
+  const ownIsCurrent = async (): Promise<boolean> => {
+    if (!bridge) return true;
+    const own = await ownHandle();
+    return !!own && bridge.target.currentPage() === own.page;
   };
 
   const keyOf = (kind: AgentStepKind, template: string, params?: AgentStepParams): string => {
@@ -214,23 +327,28 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
   ): Promise<{ result: BrowseAgentResult; trace: BrowseTrace | undefined }> => {
     const step = { kind, instruction: template };
     if (!opts.model) throw new AgentStepError(`${kind} "${safeMessage(template)}": ${NO_MODEL_MESSAGE}`, step);
-    const browser = await browserFor();
     let trace: BrowseTrace | undefined;
-    const result = await runBrowseAgent(goal, {
-      model: opts.model,
-      browser,
-      ...extra,
-      ...(opts.providerOptions ? { providerOptions: opts.providerOptions } : {}),
-      ...(opts.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}),
-      runId: `agent_${kind}`,
-      trace: {
-        repro: true,
-        capture: !!opts.onTrace,
-        onTrace: (t) => {
-          trace = t;
+    let result: BrowseAgentResult;
+    try {
+      const browser = await browserFor();
+      result = await runBrowseAgent(goal, {
+        model: opts.model,
+        browser,
+        ...extra,
+        ...(opts.providerOptions ? { providerOptions: opts.providerOptions } : {}),
+        ...(opts.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}),
+        runId: `agent_${kind}`,
+        trace: {
+          repro: true,
+          capture: !!opts.onTrace,
+          onTrace: (t) => {
+            trace = t;
+          },
         },
-      },
-    });
+      });
+    } finally {
+      detachDialogs();
+    }
     if (trace && opts.onTrace) {
       try {
         await opts.onTrace(trace, step);
@@ -274,20 +392,29 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
           const r = await replayActions(page, entry.actions, replayTimeout);
           if (r.ok) return { value: undefined, source: "replay" as const };
           if (mode === "replay") throw from(new AgentStepError(safeMessage(`act "${template}": replay failed: ${r.error}`, secrets), step), "replay");
+          // auto without a model: the replay failure is the real error (a model would re-run the step live).
+          if (!opts.model) throw from(new AgentStepError(safeMessage(`act "${template}": replay failed: ${r.error}. ${NO_REPLAY_FALLBACK}`, secrets), step), "replay");
         } else if (mode === "replay") {
           throw from(new AgentStepError(safeMessage(`act "${template}": no cached entry (mode replay)`, secrets), step), "replay");
         }
       } else if (mode === "replay") {
         throw from(new AgentStepError(safeMessage(`act "${template}": no cache (mode replay)`, secrets), step), "replay");
       }
+      const origin = httpOrigin(page.url());
       const { result, trace } = await live("act", template, `Test step: ${instruction}`, { prompt: { principal: "an automated end-to-end test", sections: sections(ACT_SECTION) } });
       const answer = result.answer ?? "";
       const failed = /^\s*STEP FAILED\b/i.test(answer);
-      if (result.status !== "done" || failed) {
-        const why = failed ? answer.replace(/^\s*STEP FAILED:?\s*/i, "") : result.error || answer || result.status;
+      const done = /^\s*STEP DONE\b/i.test(answer);
+      if (result.status !== "done" || failed || !done) {
+        const why = failed
+          ? answer.replace(/^\s*STEP FAILED:?\s*/i, "")
+          : result.status !== "done"
+            ? result.error || answer || result.status
+            : `the answer does not start with STEP DONE: ${answer.trim() || "(empty)"}`;
         throw from(new AgentStepError(safeMessage(`act "${template}" failed (${result.status}): ${why}`, secrets), step), "live");
       }
-      const c = actCacheOf(trace, secrets);
+      // A popup the step opened took over the agent's tab: replay runs everything on the test's page, so do not cache.
+      const c = (await ownIsCurrent()) ? actCacheOf(trace, secrets, origin) : { skip: "the step moved to another tab" };
       await store(key, "actions" in c ? { kind: "act", instruction: template, actions: c.actions } : undefined);
       return { value: undefined, source: "live" as const };
     });
@@ -306,6 +433,7 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
           const r = await evaluateChecks(page, entry.checks, replayTimeout);
           if (r.ok) return { value: undefined, source: "replay" as const };
           if (mode === "replay") throw from(new AgentAssertionError(safeMessage(`assert "${template}" failed: ${r.error}`, secrets), step), "replay");
+          if (!opts.model) throw from(new AgentAssertionError(safeMessage(`assert "${template}" failed: ${r.error}. ${NO_REPLAY_FALLBACK}`, secrets), step), "replay");
         } else if (mode === "replay") {
           throw from(new AgentStepError(safeMessage(`assert "${template}": no cached entry (mode replay)`, secrets), step), "replay");
         }
@@ -327,8 +455,14 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
         await store(key, undefined);
         throw from(new AgentAssertionError(safeMessage(`assert "${template}" ${outcome === "failed" ? "failed" : `ended with outcome ${outcome}`}: ${why}`, secrets), step), "live");
       }
-      const c = assertCacheOf(trace);
-      await store(key, "checks" in c ? { kind: "assert", instruction: template, checks: c.checks } : undefined);
+      const c = assertCacheOf(trace, secrets);
+      let entry: StepCacheEntry | undefined;
+      if ("checks" in c && cache) {
+        // A pass needs no checks: cache only checks that prove the claim on their own, or a weak check replays green.
+        const cover = await checksCoverClaim(opts.judge ?? opts.model!, claim, c.checks, opts.providerOptions ? { providerOptions: opts.providerOptions } : {});
+        if (cover.covers) entry = { kind: "assert", instruction: template, checks: c.checks };
+      }
+      await store(key, entry);
       return { value: undefined, source: "live" as const };
     });
   }
