@@ -1093,6 +1093,78 @@ cost the journal anything; a snapshot, read or screenshot reads no marker.
   when the browser does not answer (best effort). The recorder has `idle()` for the unbounded wait.
 - Pen Editor does not use this yet (its browser lives on between `browse_agent` calls).
 
+## MCP server (`/mcp`)
+
+A stdio MCP server that gives a coding agent (Claude Code, Codex, any MCP client) a live
+browser on the app under test: look at it, click through it, check results, and save
+screenshots and videos as evidence files. Node only; peer: `playwright-core` and a
+Chromium (`npx playwright install chromium`). No other dependency: the protocol
+(newline-delimited JSON-RPC 2.0: `initialize`, `ping`, `tools/list`, `tools/call`) is
+written by hand. Design: `docs/specs/2026-12-13-mcp-server-design.md`.
+
+```json
+{
+  "mcpServers": {
+    "browser": {
+      "command": "node",
+      "args": ["node_modules/@sideform/browser-agent/dist/mcp/bin.js"],
+      "env": { "APP_URL": "http://localhost:5173" }
+    }
+  }
+}
+```
+
+With the package installed (`npm i @sideform/browser-agent playwright-core`), the bin is
+`npx browser-agent-mcp`. Claude Code: `claude mcp add browser --env APP_URL=http://localhost:5173 -- npx browser-agent-mcp`.
+Codex (`~/.codex/config.toml`): `[mcp_servers.browser]` with `command = "npx"`, `args = ["browser-agent-mcp"]`,
+`env = { APP_URL = "http://localhost:5173" }`.
+
+Environment:
+
+| Variable | Meaning |
+|---|---|
+| `APP_URL` | The app under test. `browse_open` without `url` opens it; a `url` that starts with `/` resolves against it. |
+| `BROWSER_AGENT_HEADLESS=0` | Show the browser window (default headless). |
+| `BROWSER_AGENT_EXECUTABLE_PATH` | A Chromium binary to launch instead of Playwright's own. |
+
+One server process has one browser, one context and one current page. Chromium starts on
+the first browser tool call and closes when stdin ends or on SIGTERM/SIGINT. Tool calls
+run one at a time. stdout carries only JSON-RPC; logs go to stderr and never print env
+values.
+
+Tools:
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `browse_open` | `url?` | The package's `browse_open` (result with a `snapshot`), plus the `APP_URL` rules above. |
+| `browse_snapshot` | none | Interactive elements with indexes and a `snapshotId`. |
+| `browse_screenshot` | `annotate?`, `waitFor?` | The JSON (without `imageData`) as text, and the image as MCP image content (JPEG). |
+| `browse_act` | `action` or `actions[]`, `index` + `snapshotId` or `target`, `text`, `key`, ... | Click, type, select, press, scroll, upload, viewport, ...; a batch of up to 10. |
+| `browse_read` | `maxChars?`, `selector?` | Visible text. |
+| `browse_tabs` | `action`, `tabId?`, `url?` | List, switch, close and open tabs. |
+| `browse_find_images` | `minWidth?`, `minHeight?`, `limit?` | Images on the page. |
+| `browse_assert` | `checks` (1 to 10 `QaCheck`s) | The deterministic checks of `qa_assert` (QA mode): `{ passed, results }`, one result per check. `no_console_errors` / `no_failed_requests` count everything since the browser started. |
+| `save_screenshot` | `path` (`.png`), `fullPage?` | Writes a PNG of the current page; `path` is relative to the server's working directory and must stay inside it (no `..`, no absolute path elsewhere, no symlink out). Returns the path. |
+| `start_recording` | `path` (`.webm`) | Moves the browser to a new context with `recordVideo` (same cookies, storage and URL; in-page state such as an open dialog is lost). Same path rules. |
+| `stop_recording` | none | Closes the recording context, writes the video, and moves back to a context without video on the same URL. Only the first tab of the recording is in the video. |
+
+The seven browse tools run through `executeBrowseTool` over
+`controllerBridge(new BrowserController(new PlaywrightTarget(context), { cursor: false }))`,
+with the descriptions of `browseToolDefinitions`. Their input schemas are the zod schemas,
+converted to JSON Schema by a small converter (`zodToJsonSchema`, exported); each call is
+validated with the zod schema itself, so `browse_act`'s strict-mode placeholder clean-up
+still runs. Invalid arguments, a refused path and a tool `{ error }` come back as a tool
+result with `isError: true`; an unknown method or tool is a JSON-RPC error.
+
+In-process (tests, a host with its own streams):
+
+```ts
+import { startBrowserAgentMcpServer } from "@sideform/browser-agent/mcp";
+
+const server = startBrowserAgentMcpServer({ input, output, appUrl, cwd, headless: true });
+await server.closed; // after `input` ends and the browser is closed
+```
+
 ## Isomorphism
 
 `src/loop` and `src/policy` use no Node built-ins and no Playwright, so they

@@ -12,6 +12,9 @@
     "LICENSE"
   ],
   "main": "./dist/index.js",
+  "bin": {
+    "browser-agent-mcp": "dist/mcp/bin.js"
+  },
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
@@ -81,6 +84,10 @@
     "./test": {
       "types": "./dist/test/index.d.ts",
       "default": "./dist/test/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp/index.d.ts",
+      "default": "./dist/mcp/index.js"
     }
   },
   "scripts": {
@@ -173,6 +180,9 @@
       ],
       "test": [
         "dist/test/index.d.ts"
+      ],
+      "mcp": [
+        "dist/mcp/index.d.ts"
       ]
     }
   },
