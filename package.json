@@ -13,6 +13,9 @@
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "bin": {
+    "browser-agent-explore": "./dist/explore/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -77,6 +80,10 @@
     "./agent/ai-sdk": {
       "types": "./dist/agent/aiSdk.d.ts",
       "default": "./dist/agent/aiSdk.js"
+    },
+    "./explore": {
+      "types": "./dist/explore/index.d.ts",
+      "default": "./dist/explore/index.js"
     }
   },
   "scripts": {
@@ -92,13 +99,17 @@
   },
   "peerDependencies": {
     "ai": "^7.0.0",
-    "playwright-core": "^1.55.0"
+    "playwright-core": "^1.55.0",
+    "@ai-sdk/openai-compatible": "^3.0.0"
   },
   "peerDependenciesMeta": {
     "ai": {
       "optional": true
     },
     "playwright-core": {
+      "optional": true
+    },
+    "@ai-sdk/openai-compatible": {
       "optional": true
     }
   },
@@ -166,6 +177,9 @@
       ],
       "agent/ai-sdk": [
         "dist/agent/aiSdk.d.ts"
+      ],
+      "explore": [
+        "dist/explore/index.d.ts"
       ]
     }
   },
