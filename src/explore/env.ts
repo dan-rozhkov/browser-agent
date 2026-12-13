@@ -42,7 +42,9 @@ export async function modelFromEnv(env: NodeJS.ProcessEnv = process.env): Promis
   }
   const openrouter = isOpenRouter(baseURL);
   const name = openrouter ? "openrouter" : "openaiCompatible";
-  const provider = createOpenAICompatible({ name, baseURL, apiKey });
+  // Structured outputs on: without it the provider sends no JSON schema, and the planner's and the
+  // tester's structured answers (scenarios, the assert coverage question) do not match their schemas.
+  const provider = createOpenAICompatible({ name, baseURL, apiKey, supportsStructuredOutputs: true });
   return {
     model: provider(modelId),
     modelId,

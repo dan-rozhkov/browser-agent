@@ -17,6 +17,11 @@ describe("modelFromEnv", () => {
     expect(r.providerOptions).toEqual({ openrouter: { reasoning: { effort: "none" } } });
   });
 
+  it("turns structured outputs on, so a JSON schema reaches the model", async () => {
+    const r = await modelFromEnv({ OPENROUTER_API_KEY: "sk-secret-1" });
+    expect((r.model as unknown as { supportsStructuredOutputs: boolean }).supportsStructuredOutputs).toBe(true);
+  });
+
   it("prefers BROWSER_AGENT_API_KEY and takes the base URL and model id", async () => {
     const r = await modelFromEnv({ BROWSER_AGENT_API_KEY: "k1", OPENROUTER_API_KEY: "k2", BROWSER_AGENT_BASE_URL: "http://127.0.0.1:1/v1", BROWSER_AGENT_MODEL: "local/m" });
     expect(r.modelId).toBe("local/m");
