@@ -223,12 +223,98 @@ export const BOX_VISIBLE_JS = `
  * tell "found, but only hidden" apart from "found and visible" and refuse to
  * act on the former (see CLICK_JS/TYPE_JS/LOCATE_TARGET_JS's own doc
  * comments) instead of silently clicking/typing into it.
+ *
+ * A text match that is a <label> (or sits inside one), or the source of a
+ * control's aria-labelledby, names that control rather than being the target
+ * itself. `findByText(needle, wantEditable)` hands back the labelled control
+ * instead of the label when:
+ *  - `wantEditable` (a type action) and the control takes text (input other
+ *    than hidden/range/button-likes, textarea, contenteditable): typing into
+ *    a <label> fails with "Element is not editable";
+ *  - the label is visually hidden (the sr-only 1px / clip pattern) and the
+ *    control is visible: the user sees and clicks the control, not a 1x1 box;
+ *  - the match is hidden (display:none aria-labelledby source) and the
+ *    control is visible: then it counts as a visible match.
+ * A visible label of a visible control is kept for a click (clicking a label
+ * activates its control anyway), and a visible label of a hidden-on-purpose
+ * checkbox stays the click target (see penToggleProxy).
  */
 const FIND_BY_TEXT_JS = `
   ${DEEP_QUERY_HELPER_JS}
   ${TEXT_CLEAN_JS}
   ${BOX_VISIBLE_JS}
-  function findByText(needle) {
+  // A form control an aria-labelledby source can stand for (never a dialog
+  // or region titled by a heading).
+  function penLabelableControl(n) {
+    var t = (n.tagName || "").toLowerCase();
+    if (t === "input" || t === "select" || t === "textarea" || n.isContentEditable === true) return true;
+    var role = (n.getAttribute("role") || "").toLowerCase();
+    return ["textbox", "searchbox", "combobox", "checkbox", "radio", "switch", "slider", "spinbutton", "listbox"].indexOf(role) >= 0;
+  }
+
+  // The control a label-like element names: the <label> it is or sits in
+  // (label.control, its for= id, a nested control), else the element (or an
+  // ancestor within 3 levels) whose id a control's aria-labelledby lists.
+  function penLabelledControl(el) {
+    var lab = el.closest ? el.closest("label") : null;
+    if (lab) {
+      var ctl = lab.control || null;
+      if (!ctl) {
+        var forId = lab.getAttribute("for");
+        var root = lab.getRootNode ? lab.getRootNode() : document;
+        if (forId && root && root.getElementById) ctl = root.getElementById(forId);
+        if (!ctl && !forId) ctl = lab.querySelector("input:not([type=hidden]), select, textarea, [contenteditable=''], [contenteditable='true']");
+      }
+      if (ctl && ctl !== lab) return { source: lab, control: ctl };
+    }
+    var node = el;
+    for (var up = 0; node && node.nodeType === 1 && up < 4; up++, node = node.parentElement) {
+      if (!node.id) continue;
+      var nodeRoot = node.getRootNode ? node.getRootNode() : document;
+      var refs = nodeRoot && nodeRoot.querySelectorAll ? nodeRoot.querySelectorAll("[aria-labelledby]") : [];
+      for (var ri = 0; ri < refs.length; ri++) {
+        if (refs[ri] === node || node.contains(refs[ri]) || !penLabelableControl(refs[ri])) continue;
+        var ids = (refs[ri].getAttribute("aria-labelledby") || "").split(/\\s+/);
+        if (ids.indexOf(node.id) >= 0) return { source: node, control: refs[ri] };
+      }
+    }
+    return null;
+  }
+
+  // The sr-only pattern: a box of at most 1px, or clipped to nothing.
+  function penVisuallyHidden(el) {
+    var r = el.getBoundingClientRect();
+    if (r.width <= 1 || r.height <= 1) return true;
+    var st = getComputedStyle(el);
+    var clip = (st.clip || "").replace(/\\s+/g, "");
+    if (/^rect\\(0(px)?,?0(px)?,?0(px)?,?0(px)?\\)$/.test(clip)) return true;
+    var clipPath = (st.clipPath || "").replace(/\\s+/g, "");
+    return clipPath === "inset(50%)" || clipPath === "inset(100%)";
+  }
+
+  function penTakesText(n) {
+    var t = (n.tagName || "").toLowerCase();
+    if (t === "textarea") return true;
+    if (n.isContentEditable === true) return true;
+    if (t !== "input") return false;
+    var type = (n.getAttribute("type") || "text").toLowerCase();
+    return ["hidden", "range", "checkbox", "radio", "button", "submit", "reset", "image", "file"].indexOf(type) === -1;
+  }
+
+  // A label-like match, swapped for the control it names when the doc
+  // comment's rules say so; null keeps the match.
+  function penLabelSwap(el, hidden, wantEditable) {
+    var named = penLabelledControl(el);
+    if (!named || named.control === el) return null;
+    var ctl = named.control;
+    var ctlVisible = penBoxVisible(ctl);
+    if (wantEditable && penTakesText(ctl) && (ctlVisible || hidden)) return { el: ctl, hidden: !ctlVisible };
+    if (!ctlVisible) return null;
+    if (hidden || penVisuallyHidden(named.source)) return { el: ctl, hidden: false };
+    return null;
+  }
+
+  function findByText(needle, wantEditable) {
     var wanted = needle.trim().toLowerCase();
     if (!wanted) return null;
     var clickableSelector = "a, button, [role='button'], input, select, textarea, [onclick]";
@@ -295,14 +381,14 @@ const FIND_BY_TEXT_JS = `
       search(clickableSelector, partial, true) ||
       search("body *", exact, true) ||
       search("body *", partial, true);
-    if (visibleMatch) return { el: visibleMatch, hidden: false };
+    if (visibleMatch) return penLabelSwap(visibleMatch, false, wantEditable) || { el: visibleMatch, hidden: false };
 
     var hiddenMatch =
       search(clickableSelector, exact, false) ||
       search(clickableSelector, partial, false) ||
       search("body *", exact, false) ||
       search("body *", partial, false);
-    if (hiddenMatch) return { el: hiddenMatch, hidden: true };
+    if (hiddenMatch) return penLabelSwap(hiddenMatch, true, wantEditable) || { el: hiddenMatch, hidden: true };
     return null;
   }
 `;
@@ -1849,7 +1935,7 @@ const LOCATE_TARGET_JS = `
       // text match's own refusal — a hidden-only text match used to
       // short-circuit here without ever trying the selector fallback. Same
       // order as CLICK_JS/TYPE_JS now use.
-      var found = findByText(args.target);
+      var found = findByText(args.target, args.operation === "TYPE_TEXT" || args.op === "type");
       if (found && !found.hidden) {
         el = found.el;
       } else {
@@ -2769,7 +2855,7 @@ export const TYPE_JS = `(() => {
   // Text first, selector as fallback — see CLICK_JS's comment for why.
   // Code review finding 5: same visible-text → selector → hidden-text-
   // error order as CLICK_JS — see its comment.
-  var found = findByText(target);
+  var found = findByText(target, true);
   var el = found && !found.hidden ? found.el : null;
   if (!el) el = findBySelector(target);
   if (!el && found && found.hidden) {
@@ -5848,7 +5934,7 @@ export const CURSOR_JS = `(() => {
       // — that refusal happens in CLICK_JS/TYPE_JS/CLICK_RESOLVE_JS/
       // LOCATE_TARGET_JS), so a hidden match is still an acceptable point to
       // aim at here.
-      var textMatch = findByText(args.target);
+      var textMatch = findByText(args.target, args.action === "type");
       return (textMatch && textMatch.el) || findBySelector(args.target);
     }
     return null;
