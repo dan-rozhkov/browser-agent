@@ -19,14 +19,22 @@ export const MANUAL_IRREVERSIBLE_LINE =
 export const SUBAGENT_IRREVERSIBLE_LINE =
   "- Before an irreversible step (purchase, booking, payment, sending, submitting a form with personal data, deleting), stop. Do not do the step. Give your final answer: say what is pending and what you found. Exception: if the task text says the user already confirmed that exact step, do it.";
 
+/**
+ * Stop rule for a subagent. A/B on Online-Mind2Web, 14.12.2026 (deepseek-v4.1-flash-1214, 30 tasks x 3):
+ * steps p75 51 -> 33, runs at the step limit 11 -> 6, solved 67% -> 72% (tasks without anti-bot walls).
+ * Not in the chat guidance (the model can ask the user there) and not in QA mode (QA explores on purpose).
+ */
+export const SUBAGENT_STOP_LINE =
+  "- Stop as soon as you have the answer. When the page shows the value or the result that the task asks for, give your final answer. Do not check it again with another tool (screenshot, read, scroll), and do not open more pages to confirm it. If you looked in the likely places (the site search, the main menu, the matching section) and did not find what the task asks for, stop and report the goal as not completed. Do not try every row, every selector or every page.";
+
 /** The guidance for a model that drives the browser in a chat (Pen Editor's "manual" mode). */
 export function buildManualBrowserGuidance(opts: { extraBullets?: readonly string[] } = {}): string {
   return [BROWSE_GUIDANCE_CORE, MANUAL_IRREVERSIBLE_LINE, ...(opts.extraBullets ?? [])].join("\n");
 }
 
-/** The guidance for a subagent: the same core, the stop-and-report rule for irreversible steps. */
+/** The guidance for a subagent: the same core, the stop-and-report rule for irreversible steps, the stop rule. */
 export function buildSubagentBrowserGuidance(opts: { extraBullets?: readonly string[] } = {}): string {
-  return [BROWSE_GUIDANCE_CORE, SUBAGENT_IRREVERSIBLE_LINE, ...(opts.extraBullets ?? [])].join("\n");
+  return [BROWSE_GUIDANCE_CORE, SUBAGENT_IRREVERSIBLE_LINE, SUBAGENT_STOP_LINE, ...(opts.extraBullets ?? [])].join("\n");
 }
 
 export interface BuildBrowseAgentPromptOptions {

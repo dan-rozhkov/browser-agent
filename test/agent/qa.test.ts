@@ -11,7 +11,7 @@ import {
   type QaStep,
 } from "../../src/agent/qa.js";
 import { BROWSE_AGENT_ERROR_MAX_CHARS } from "../../src/agent/limits.js";
-import { buildBrowseAgentPrompt, BROWSE_AGENT_CLOSING, SUBAGENT_IRREVERSIBLE_LINE } from "../../src/agent/prompt.js";
+import { buildBrowseAgentPrompt, buildManualBrowserGuidance, BROWSE_AGENT_CLOSING, SUBAGENT_IRREVERSIBLE_LINE, SUBAGENT_STOP_LINE } from "../../src/agent/prompt.js";
 import { describeElement, isIndexCheck, normalizeTarget } from "../../src/shared/qaTargets.js";
 import { QA_AGENT_CLOSING, QA_IRREVERSIBLE_LINE } from "../../src/agent/qaCore.js";
 import { createBrowseAgentSession } from "../../src/agent/session.js";
@@ -424,6 +424,10 @@ describe("buildBrowseAgentPrompt({ qa })", () => {
     expect(text).not.toContain(SUBAGENT_IRREVERSIBLE_LINE);
   });
 
+  it("has no subagent stop rule: QA explores on purpose", () => {
+    expect(text).not.toContain(SUBAGENT_STOP_LINE);
+  });
+
   it("puts the QA section after the host sections and ends with the QA closing, which names qa_verdict", () => {
     expect(text.indexOf("Host section.")).toBeLessThan(text.indexOf(QA_PROMPT_SECTION));
     expect(text.endsWith(QA_AGENT_CLOSING)).toBe(true);
@@ -439,6 +443,11 @@ describe("buildBrowseAgentPrompt({ qa })", () => {
   it("without qa the prompt is the subagent one", () => {
     const plain = buildBrowseAgentPrompt();
     expect(plain).toContain(SUBAGENT_IRREVERSIBLE_LINE);
+    expect(plain).toContain(SUBAGENT_STOP_LINE);
+    // The stop rule follows the irreversible-step rule and comes before the host bullets.
+    const withHost = buildBrowseAgentPrompt({ guidanceBullets: ["- Host bullet."] });
+    expect(withHost.indexOf(SUBAGENT_IRREVERSIBLE_LINE)).toBeLessThan(withHost.indexOf(SUBAGENT_STOP_LINE));
+    expect(withHost.indexOf(SUBAGENT_STOP_LINE)).toBeLessThan(withHost.indexOf("- Host bullet."));
     expect(plain.endsWith(BROWSE_AGENT_CLOSING)).toBe(true);
   });
 });
@@ -464,5 +473,11 @@ describe("createStepRecorder: typed text (known secret values)", () => {
       "[redacted]",
     ]);
     expect(JSON.stringify(steps)).not.toMatch(/pw-111111|tok-[2-5]/);
+  });
+});
+
+describe("buildManualBrowserGuidance", () => {
+  it("has no subagent stop rule: in a chat the model can ask the user", () => {
+    expect(buildManualBrowserGuidance()).not.toContain(SUBAGENT_STOP_LINE);
   });
 });
