@@ -19,7 +19,7 @@ Environment:
   BROWSER_AGENT_API_KEY or OPENROUTER_API_KEY   required
   BROWSER_AGENT_BASE_URL     default https://openrouter.ai/api/v1
   BROWSER_AGENT_MODEL        default deepseek/deepseek-v4.1-flash
-  BROWSER_AGENT_JUDGE_MODEL  optional QA judge
+  BROWSER_AGENT_JUDGE_MODEL  QA judge: default openai/gpt-6-luna on OpenRouter, "off" for none
   APP_URL                    the app, when --url is not given
 
 Exit codes: 0 no scenario failed (or skipped: no user-visible change),

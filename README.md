@@ -818,7 +818,10 @@ const count = await agent.extract("how many todos are listed?");   // always liv
   as in the Playwright export (`getByRole` with an exact name, `getByTestId`, `getByLabel` exact...), 5 s per action
   (`replayTimeoutMs`).
 - **`assert(claim)`**: live, a QA run (`qa`, with `judge` when given) checks the claim without changing the page.
-  `passed` passes; anything else throws `AgentAssertionError` with the reason or the outcome. It is cached only when
+  `passed` passes; anything else throws `AgentAssertionError` with the reason or the outcome. A `passed` outcome the
+  judge could not review (`qa.judge` is `{ error }`: timeout, provider error, invalid answer) throws `AgentStepError`
+  and is not cached: an unreviewed pass is not proven. `act` and `extract` have no judge: the test's own checks
+  after them verify their effect. It is cached only when
   the outcome is `passed`, every `qa_assert` check of the run passed and is deterministic (`text`, `element`,
   `value`, `count`, `url`, with a selector or a recorded locator), no check holds a secret param value, the run did
   not act on the page, the run did not read the page (snapshot, read, screenshot, find images) after its last
@@ -889,7 +892,10 @@ OPENROUTER_API_KEY=... APP_URL=http://localhost:5173 \
 - Models (`modelFromEnv`): an OpenAI-compatible provider (peer `@ai-sdk/openai-compatible`).
   `BROWSER_AGENT_BASE_URL` (default OpenRouter), `BROWSER_AGENT_API_KEY` or `OPENROUTER_API_KEY`,
   `BROWSER_AGENT_MODEL` (default `deepseek/deepseek-v4.1-flash`, reasoning off on OpenRouter),
-  `BROWSER_AGENT_JUDGE_MODEL` (optional). The key is never printed.
+  `BROWSER_AGENT_JUDGE_MODEL`: the QA judge. Unset or empty on OpenRouter, it is `openai/gpt-6-luna`
+  (`EXPLORE_DEFAULT_JUDGE_MODEL`, another family than the acting model); on another base URL there is no default
+  judge. `off` runs without one. A pass the judge could not review counts as `inconclusive` (reason
+  `Judge error: ...`). The key is never printed.
 
 Output in `--out` (default `.browser-agent/results/explore`). A new run removes only what an earlier run of
 this tool wrote there: `report.json`, `report.md` and the scenario folders that `report.json` lists. Other

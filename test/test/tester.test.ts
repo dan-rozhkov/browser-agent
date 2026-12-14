@@ -275,6 +275,24 @@ describe.skipIf(!browser)("createAgentTester (real Chromium)", () => {
     expect(Object.keys((await readCache()).steps)).toHaveLength(1);
   });
 
+  it("assert: a pass the judge could not review fails the step and is not cached", async () => {
+    await page.goto(`${base}/?items=milk`);
+    const main = scriptedModel(assertScript("milk", true));
+    const judge = new MockLanguageModelV3({
+      doGenerate: async (options: { prompt?: unknown }) => {
+        if (isCoverageRequest(options)) return coverageAnswer(true);
+        throw new Error("provider down");
+      },
+    });
+    const err = await createAgentTester({ page, model: main.model, judge, cache: fileStepCache(dir), scope: SCOPE })
+      .assert("the list shows milk")
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AgentStepError);
+    expect(err).not.toBeInstanceOf(AgentAssertionError);
+    expect((err as Error).message).toMatch(/the judge could not review the pass: .*provider down/);
+    expect(await readdir(dir)).toEqual([]);
+  });
+
   it("assert: a run that read the page after its last check is not cached", async () => {
     await page.goto(`${base}/?items=milk`);
     const { model, calls } = scriptedModel(() => [
