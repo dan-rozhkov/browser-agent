@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.5.0](https://github.com/dan-rozhkov/browser-agent/compare/v0.4.13...v0.5.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **explore:** with an OpenRouter key and no BROWSER_AGENT_JUDGE_MODEL, live asserts and explore scenarios now make a judge request, and a judge error fails an assert. Set BROWSER_AGENT_JUDGE_MODEL=off for the old behavior.
+
+### Features
+
+* **explore:** judge passes with openai/gpt-6-luna by default on OpenRouter ([cabd542](https://github.com/dan-rozhkov/browser-agent/commit/cabd5420382fe73161cd425d8505772a72dc9c87))
+* **mcp:** browse_open_test opens a test and stops where it failed ([b6fd6d8](https://github.com/dan-rozhkov/browser-agent/commit/b6fd6d8e59640fec5a4a8c7105e5b000f4544afa))
+* **mcp:** browse_open_test runs one test on the session's browser and stops where it failed ([1a11922](https://github.com/dan-rozhkov/browser-agent/commit/1a11922b3cb7d90d7028fb6a9c15acd6f65ca740))
+
+
+### Bug Fixes
+
+* **explore:** cut false alarms: show key focus, re-run and triage failures ([deddaac](https://github.com/dan-rozhkov/browser-agent/commit/deddaac5c0cd5d3f7d9dd55b9b53fc2095e9ca71))
+* **explore:** cut false alarms: show key focus, re-run and triage failures ([89efeaf](https://github.com/dan-rozhkov/browser-agent/commit/89efeaf03b000b91b570aa9fdf8881e9072b6a7c))
+* **explore:** keep the finding when every check is quoted, sample the second triage answer, keep field text out of focused labels ([e9f88fb](https://github.com/dan-rozhkov/browser-agent/commit/e9f88fb0de811c53523efc0d9254fbeb4f9caba1))
+* **mcp:** browse_open_test runs exactly the chosen test, once ([b3a1435](https://github.com/dan-rozhkov/browser-agent/commit/b3a1435444a22bf4ab6b4d976b711a42a95e65f8))
+
 ## [0.4.13](https://github.com/dan-rozhkov/browser-agent/compare/v0.4.12...v0.4.13) (2026-12-13)
 
 
