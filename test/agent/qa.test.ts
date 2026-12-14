@@ -124,6 +124,9 @@ describe("qa_verdict", () => {
     expect(QA_PROMPT_SECTION).toContain("`blocked` is not a fail.");
     expect(QA_PROMPT_SECTION).toContain("only when you are about to give `fail` because a feature or an element is missing");
     expect(QA_PROMPT_SECTION).toContain("Do not guess URLs.");
+    // A key on the wrong focus is the agent's own step, not a defect (explore false alarm, 2026-12).
+    expect(QA_PROMPT_SECTION).toContain("press Enter or Space only when `focused` names the element the scenario means.");
+    expect(QA_PROMPT_SECTION).toContain("Your own wrong step is not a defect of the app.");
     expect(QA_PROMPT_SECTION).toContain("A 404 on a URL you guessed is not a defect.");
     expect(QA_PROMPT_SECTION.indexOf("Do not guess URLs.")).toBeGreaterThan(QA_PROMPT_SECTION.indexOf("Otherwise, mark it as missing"));
     expect(QA_PROMPT_SECTION.indexOf("Do not guess URLs.")).toBeLessThan(QA_PROMPT_SECTION.indexOf("A blocked step"));

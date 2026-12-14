@@ -13,6 +13,7 @@ Options:
   --max <n>              most scenarios (default: 5)
   --concurrency <n>      scenarios at once (default: 3)
   --context <file>       extra text for the planner: the issue, acceptance criteria
+  --no-confirm           report a failed scenario as is: no re-run, no triage
   -h, --help             show this help
 
 Environment:
@@ -33,6 +34,8 @@ export interface ExploreArgs {
   max?: number;
   concurrency?: number;
   contextFile?: string;
+  /** False with --no-confirm. */
+  confirmFailures?: boolean;
 }
 
 function positiveInt(name: string, value: string | undefined): number | undefined | { error: string } {
@@ -53,6 +56,7 @@ export function parseExploreArgs(argv: string[]): ExploreArgs | { help: true } |
         max: { type: "string" },
         concurrency: { type: "string" },
         context: { type: "string" },
+        "no-confirm": { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -75,5 +79,6 @@ export function parseExploreArgs(argv: string[]): ExploreArgs | { help: true } |
     ...(max !== undefined ? { max } : {}),
     ...(concurrency !== undefined ? { concurrency } : {}),
     ...(values.context ? { contextFile: values.context } : {}),
+    ...(values["no-confirm"] ? { confirmFailures: false } : {}),
   };
 }

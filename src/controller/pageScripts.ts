@@ -3536,6 +3536,57 @@ export const SLIDER_READ_JS = `(() => {
 })()`;
 
 /**
+ * The element that has keyboard focus, as the element table names it: its tag, its role (the
+ * `role` attribute, or the input type of an `<input>`) and its label (LABEL_HELPER_JS, the label the
+ * snapshot reports; a contenteditable, textarea or select by its aria-label, label, placeholder or title
+ * only, never its text). It goes into shadow roots and same-origin frames. `focused: null` when nothing
+ * but the body has focus. Never a field's value: the label only. `press` adds it to its result, so
+ * the agent sees where a Tab moved the focus before it presses Enter or Space there.
+ */
+export const FOCUSED_ELEMENT_JS = `(() => {
+  ${LABEL_HELPER_JS}
+  var a = document.activeElement;
+  for (var guard = 0; a && guard < 20; guard++) {
+    if (a.shadowRoot && a.shadowRoot.activeElement) { a = a.shadowRoot.activeElement; continue; }
+    var t = (a.tagName || "").toLowerCase();
+    if (t === "iframe" || t === "frame") {
+      var inner = null;
+      try { inner = a.contentDocument ? a.contentDocument.activeElement : null; } catch (e) { inner = null; }
+      if (inner && inner !== a.contentDocument.body && inner !== a.contentDocument.documentElement) { a = inner; continue; }
+    }
+    break;
+  }
+  if (!a || !a.tagName || a === document.body || a === document.documentElement) return { focused: null };
+  var tag = a.tagName.toLowerCase();
+  var out = { tag: tag };
+  var role = (a.getAttribute("role") || "").trim();
+  if (role) out.role = role;
+  else if (tag === "input") out.role = (a.getAttribute("type") || "text").toLowerCase();
+  // A field that holds typed text (contenteditable, textarea, select) is named without its text: its
+  // aria-label, its <label>, its placeholder or title. Other elements use the element table's label.
+  function fieldName(el) {
+    var parts = [el.getAttribute("aria-label")];
+    // A wrapping <label> holds the field itself: read a clone without its controls, as baseLabelOf does.
+    if (el.labels) for (var li = 0; li < el.labels.length; li++) {
+      var clone = el.labels[li].cloneNode(true);
+      var inner = clone.querySelectorAll("input, select, textarea, button, [contenteditable]");
+      for (var ci = 0; ci < inner.length; ci++) inner[ci].remove();
+      parts.push(clone.textContent);
+    }
+    parts.push(el.getAttribute("placeholder"), el.getAttribute("title"));
+    for (var pi = 0; pi < parts.length; pi++) {
+      var v = (parts[pi] || "").trim().replace(/\\s+/g, " ");
+      if (v) return v.slice(0, PEN_LABEL_MAX);
+    }
+    return "";
+  }
+  var label = "";
+  try { label = a.isContentEditable || tag === "textarea" || tag === "select" ? fieldName(a) : truncatedLabelOf(a); } catch (e) { label = ""; }
+  if (label) out.label = label;
+  return { focused: out };
+})()`;
+
+/**
  * Scroll safety for the slider key presses: an unhandled Home/End/PageUp/
  * PageDown/arrow falls through to the browser and scrolls the page.
  * - `guard` / `unguard`: install/remove a last-in-bubble window keydown

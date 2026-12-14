@@ -5,8 +5,10 @@ import type { LanguageModel } from "ai";
 import type { Browser } from "playwright-core";
 import { runBrowseAgent } from "../agent/aiSdk.js";
 import { QA_JUDGE_CONTEXT_MAX_CHARS } from "../agent/qaJudge.js";
+import { REASON_MAX_CHARS, cut } from "../shared/qaChecks.js";
 import { redactUrlSecrets, splitTraceAssets, type BrowseTrace } from "../shared/trace.js";
 import type { QaOutcome } from "../shared/qaTypes.js";
+import { EXPLORE_TRIAGE_VOTES, triageFailure } from "./triage.js";
 import { filterDiff, readGitDiff, type FilteredDiff } from "./diff.js";
 import { modelFromEnv } from "./env.js";
 import { EXPLORE_DEFAULT_MAX_SCENARIOS, planScenarios, scenarioGoal, type ExplorePlan, type ExploreScenario } from "./plan.js";
@@ -18,11 +20,14 @@ import {
   slugify,
   summarize,
   type ExploreReport,
+  type ExploreRerun,
   type ExploreScenarioReport,
 } from "./report.js";
 
 export const EXPLORE_DEFAULT_OUT = ".browser-agent/results/explore";
 export const EXPLORE_DEFAULT_CONCURRENCY = 3;
+/** Re-runs of a failed scenario at most (`confirmFailures`). */
+export const EXPLORE_MAX_RERUNS = 2;
 
 export interface ExploreOptions {
   /** Git ref of the base: the diff is `git diff <ref>...HEAD`. */
@@ -54,6 +59,18 @@ export interface ExploreOptions {
   browser?: Browser;
   /** Default true. */
   headless?: boolean;
+  /**
+   * Re-run a failed scenario, in a fresh browser context, before it counts as a finding. Default true.
+   * Up to two re-runs: a failure that comes back in either is confirmed; one that both re-runs pass is
+   * `inconclusive` (not reproduced), because a defect of the app fails every time while a wrong step of the
+   * agent (a key on the wrong focus) does not. The re-runs are in `reruns` of the scenario; their files are
+   * in `<scenario>/rerun-<n>/`.
+   * When a re-run fails too, the judge (else the acting model) triages the failure twice, independently. When
+   * both answers quote checks of the scenario that its own steps make impossible (such a scenario fails every
+   * run), the scenario runs once more without those checks (`recheck`); only when that run passes is it
+   * `inconclusive` ("Not a defect"). The deciding answer is in `triage` of the scenario.
+   */
+  confirmFailures?: boolean;
   /** Per-scenario request cap and deadline of `runBrowseAgent`. */
   maxRequests?: number;
   deadlineMs?: number;
@@ -311,6 +328,7 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreResult> {
           url,
           ...(judge ? { judge } : {}),
           ...(judgeContext ? { judgeContext } : {}),
+          change: [plan.reason, opts.context?.trim()].filter(Boolean).join("\n\n"),
           ...(providerOptions ? { providerOptions } : {}),
           opts,
           log,
@@ -338,11 +356,15 @@ export async function runExplore(opts: ExploreOptions): Promise<ExploreResult> {
     } else if (s.passed === 0) {
       report.status = "error";
       report.exitCode = 2;
-      report.message = `No scenario passed or failed (${s.inconclusive} inconclusive, ${s.error} error): nothing was proven. See the scenarios below.`;
+      const notRepro = report.scenarios.filter(notReproduced).length;
+      report.message = `No scenario passed or failed (${s.inconclusive} inconclusive, ${s.error} error${notRepro ? `; ${notRepro} failed once and passed both re-runs: not reproduced, maybe an intermittent defect` : ""}): nothing was proven. See the scenarios below.`;
     } else {
       report.status = "passed";
       report.exitCode = 0;
-      if (s.inconclusive + s.error > 0) report.message = `${s.inconclusive + s.error} scenario(s) ended without a verdict: read them before you count this as a pass.`;
+      const unproven = s.inconclusive + s.error;
+      const notRepro = report.scenarios.filter(notReproduced).length;
+      if (unproven > 0)
+        report.message = `${unproven} scenario(s) ended without a verdict${notRepro ? ` (${notRepro} failed once and passed both re-runs: not reproduced, maybe an intermittent defect)` : ""}: read them before you count this as a pass.`;
     }
     return await finish(report, outDir);
   } catch (e) {
@@ -366,29 +388,34 @@ interface ScenarioRun {
   model: LanguageModel;
   judge?: LanguageModel;
   judgeContext?: string;
+  /** What the change does for a user (the plan's reason, then `context`): for the triage. */
+  change: string;
   url: string;
   providerOptions?: Record<string, Record<string, unknown>>;
   opts: ExploreOptions;
   log: (line: string) => void;
 }
 
-async function runScenario(run: ScenarioRun): Promise<ExploreScenarioReport> {
-  const { sc, id, outDir, opts } = run;
-  const dir = join(outDir, id);
+/** One run of a scenario: what `runBrowseAgent` gave, with its files written to `dir` (`files` paths start with `prefix`). `rerun`: 0 for the first run, else the number of the re-run of a failure. */
+interface Attempt {
+  outcome: QaOutcome;
+  status?: string;
+  verdict?: "pass" | "fail";
+  reason?: string;
+  judge?: ExploreScenarioReport["judge"];
+  error?: string;
+  consoleErrors: string[];
+  failedRequests: string[];
+  steps: number;
+  repro: string[];
+  durationMs: number;
+  files: { finalScreenshot?: string; trace?: string };
+}
+
+async function runAttempt(run: ScenarioRun, dir: string, prefix: string, rerun: number | "recheck", sc: ExploreScenario = run.sc): Promise<Attempt> {
+  const { id, opts } = run;
   const started = Date.now();
-  const entry: ExploreScenarioReport = {
-    id,
-    title: sc.title,
-    goal: sc.goal,
-    checks: sc.checks,
-    outcome: "error",
-    consoleErrors: [],
-    failedRequests: [],
-    steps: 0,
-    repro: [],
-    durationMs: 0,
-    files: { dir: id },
-  };
+  const entry: Attempt = { outcome: "error", consoleErrors: [], failedRequests: [], steps: 0, repro: [], durationMs: 0, files: {} };
   let shot: { mediaType: string; base64: string } | undefined;
   let trace: BrowseTrace | undefined;
   let opened: Awaited<ReturnType<ScenarioRun["open"]>> | undefined;
@@ -402,7 +429,7 @@ async function runScenario(run: ScenarioRun): Promise<ExploreScenarioReport> {
       model: run.model,
       browser: opened.browser,
       url: run.url,
-      runId: id.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 64),
+      runId: `${id}${rerun === "recheck" ? "-recheck" : rerun ? `-rerun-${rerun}` : ""}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 64),
       ...(run.providerOptions ? { providerOptions: run.providerOptions } : {}),
       ...(opts.signal ? { signal: opts.signal } : {}),
       ...(opts.maxRequests !== undefined ? { maxRequests: opts.maxRequests } : {}),
@@ -446,15 +473,133 @@ async function runScenario(run: ScenarioRun): Promise<ExploreScenarioReport> {
     if (shot) {
       const name = `final.${imageExt(shot.mediaType)}`;
       await writeFile(join(dir, name), Buffer.from(shot.base64, "base64"));
-      entry.files.finalScreenshot = `${id}/${name}`;
+      entry.files.finalScreenshot = `${prefix}${name}`;
     }
     if (trace) {
       await writeTrace(dir, trace);
-      entry.files.trace = `${id}/trace.json`;
+      entry.files.trace = `${prefix}trace.json`;
       entry.repro = reproSteps(trace);
     }
   } catch (e) {
     entry.error = [entry.error, `could not write the scenario files: ${errorText(e)}`].filter(Boolean).join("; ");
+  }
+  return entry;
+}
+
+/** A scenario that failed once and passed every re-run (`Not reproduced`). */
+function notReproduced(sc: ExploreScenarioReport): boolean {
+  return sc.outcome === "inconclusive" && sc.reruns !== undefined && sc.reruns.length > 0 && sc.reruns.every((r) => r.outcome === "passed");
+}
+
+/** Read through a call: TypeScript narrows a property it saw before an await. */
+function stopped(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+/** `Not reproduced: ...` within `REASON_MAX_CHARS`. */
+function notReproducedReason(first: string | undefined): string {
+  const head = "Not reproduced: the scenario failed once, then passed on two re-runs in a fresh browser. Read the first run before you file a bug. First run: ";
+  return `${head}${cut(first ?? "fail", REASON_MAX_CHARS - head.length)}`;
+}
+
+/** `Not a defect (...): <triage reason>. First run: <reason>`, within `REASON_MAX_CHARS`. */
+function notADefectReason(triage: string, first: string | undefined): string {
+  const head = "Not a defect (the scenario's expected result is wrong; it passed without it): ";
+  const room = REASON_MAX_CHARS - head.length - ". First run: ".length;
+  const t = cut(triage.trim().replace(/\.+$/, ""), Math.max(room >> 1, room - (first ?? "fail").length));
+  return `${head}${t}. First run: ${cut(first ?? "fail", room - t.length)}`;
+}
+
+async function runScenario(run: ScenarioRun): Promise<ExploreScenarioReport> {
+  const { sc, id, outDir, opts } = run;
+  const dir = join(outDir, id);
+  const first = await runAttempt(run, dir, `${id}/`, 0);
+  const entry: ExploreScenarioReport = {
+    id,
+    title: sc.title,
+    goal: sc.goal,
+    checks: sc.checks,
+    outcome: first.outcome,
+    ...(first.status !== undefined ? { status: first.status } : {}),
+    ...(first.verdict !== undefined ? { verdict: first.verdict } : {}),
+    ...(first.reason !== undefined ? { reason: first.reason } : {}),
+    ...(first.judge !== undefined ? { judge: first.judge } : {}),
+    ...(first.error !== undefined ? { error: first.error } : {}),
+    consoleErrors: first.consoleErrors,
+    failedRequests: first.failedRequests,
+    steps: first.steps,
+    repro: first.repro,
+    durationMs: first.durationMs,
+    files: { dir: id, ...first.files },
+  };
+  // A finding needs a second failed run. A failure that does not come back in two re-runs (a wrong step of
+  // the agent) is not reproduced; one that comes back in either is confirmed. A re-run without a verdict
+  // (inconclusive, error) does not show that the first run was wrong: the finding stays, and no more runs.
+  if (first.outcome === "failed" && opts.confirmFailures !== false && opts.signal?.aborted !== true) {
+    run.log(`explore: failed       ${id}  re-running to confirm`);
+    const reruns: ExploreRerun[] = [];
+    let failedAgain: Attempt | undefined;
+    for (let n = 1; n <= EXPLORE_MAX_RERUNS && failedAgain === undefined; n++) {
+      const again = await runAttempt(run, join(dir, `rerun-${n}`), `${id}/rerun-${n}/`, n);
+      reruns.push({
+        outcome: again.outcome,
+        ...(again.reason !== undefined ? { reason: again.reason } : {}),
+        ...(again.error !== undefined ? { error: again.error } : {}),
+        steps: again.steps,
+        repro: again.repro,
+        durationMs: again.durationMs,
+        files: again.files,
+      });
+      entry.durationMs += again.durationMs;
+      if (again.outcome === "failed") failedAgain = again;
+      else if (again.outcome !== "passed" || stopped(opts.signal)) break;
+    }
+    entry.reruns = reruns;
+    if (failedAgain) {
+      // Failed again: a defect of the app, or a wrong expectation of the plan (it fails every time too).
+      // Two independent answers; only two `scenario` answers lower the finding (one wrong answer must not hide a defect).
+      // The second answer is sampled (temperature 1), so the two do not repeat one deterministic mistake.
+      const ask = (_: unknown, i: number) =>
+        triageFailure({
+          ...(i > 0 ? { temperature: 1 } : {}),
+          model: run.judge ?? run.model,
+          input: { goal: sc.goal, checks: sc.checks, change: run.change, first: { ...(first.reason !== undefined ? { reason: first.reason } : {}), steps: first.repro }, again: { ...(failedAgain.reason !== undefined ? { reason: failedAgain.reason } : {}), steps: failedAgain.repro } },
+          ...(run.judge ? {} : run.providerOptions ? { providerOptions: run.providerOptions } : {}),
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+      const answers = await Promise.all(Array.from({ length: EXPLORE_TRIAGE_VOTES }, ask));
+      const triage = answers.find((a) => !("cause" in a) || a.cause !== "scenario") ?? answers[0]!;
+      entry.triage = triage;
+      // Every answer names impossible checks: the checks they all name. The finding is lowered only when the
+      // scenario then passes without those checks, so a real defect on another check (or a crash) still shows.
+      const impossible = answers.every((a) => "cause" in a && a.cause === "scenario")
+        ? sc.checks.filter((c) => answers.every((a) => "expected" in a && a.expected?.includes(c)))
+        : [];
+      // At least one check must stay: a run without checks has nothing left to fail.
+      if (impossible.length > 0 && impossible.length < sc.checks.length && !stopped(opts.signal)) {
+        const rest = { ...sc, checks: sc.checks.filter((c) => !impossible.includes(c)) };
+        run.log(`explore: failed       ${id}  re-running without ${impossible.length} impossible check(s)`);
+        const again = await runAttempt(run, join(dir, "recheck"), `${id}/recheck/`, "recheck", rest);
+        entry.recheck = {
+          checks: rest.checks,
+          outcome: again.outcome,
+          ...(again.reason !== undefined ? { reason: again.reason } : {}),
+          ...(again.error !== undefined ? { error: again.error } : {}),
+          steps: again.steps,
+          repro: again.repro,
+          durationMs: again.durationMs,
+          files: again.files,
+        };
+        entry.durationMs += again.durationMs;
+        if (again.outcome === "passed" && "cause" in triage) {
+          entry.outcome = "inconclusive";
+          entry.reason = notADefectReason(triage.reason, first.reason);
+        }
+      }
+    } else if (reruns.length === EXPLORE_MAX_RERUNS && reruns.every((r) => r.outcome === "passed")) {
+      entry.outcome = "inconclusive";
+      entry.reason = notReproducedReason(first.reason);
+    }
   }
   run.log(`explore: ${entry.outcome.padEnd(12)} ${id}  ${scrubUrls(entry.reason ?? entry.error ?? "").slice(0, 160)}`);
   return entry;
@@ -494,6 +639,36 @@ function ordered(r: ExploreReport): ExploreReport {
       repro: sc.repro.map(scrubUrls),
       durationMs: sc.durationMs,
       files: sc.files,
+      ...(sc.triage !== undefined
+        ? { triage: "error" in sc.triage ? { error: scrubUrls(sc.triage.error) } : { cause: sc.triage.cause, reason: scrubUrls(sc.triage.reason), ...(sc.triage.expected !== undefined ? { expected: sc.triage.expected } : {}) } }
+        : {}),
+      ...(sc.recheck !== undefined
+        ? {
+            recheck: {
+              checks: sc.recheck.checks,
+              outcome: sc.recheck.outcome,
+              ...(sc.recheck.reason !== undefined ? { reason: scrubUrls(sc.recheck.reason) } : {}),
+              ...(sc.recheck.error !== undefined ? { error: scrubUrls(sc.recheck.error) } : {}),
+              steps: sc.recheck.steps,
+              repro: sc.recheck.repro.map(scrubUrls),
+              durationMs: sc.recheck.durationMs,
+              files: sc.recheck.files,
+            },
+          }
+        : {}),
+      ...(sc.reruns !== undefined
+        ? {
+            reruns: sc.reruns.map((rr) => ({
+              outcome: rr.outcome,
+              ...(rr.reason !== undefined ? { reason: scrubUrls(rr.reason) } : {}),
+              ...(rr.error !== undefined ? { error: scrubUrls(rr.error) } : {}),
+              steps: rr.steps,
+              repro: rr.repro.map(scrubUrls),
+              durationMs: rr.durationMs,
+              files: rr.files,
+            })),
+          }
+        : {}),
     })),
   };
   return out;

@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { ARGS_MARKER, CAPTURE_JS, CLICK_RESOLVE_JS, FOCUSED_SELECT_KEY_JS, CURSOR_JS, CSS_QUERY_JS, PASSWORD_MASK_JS, READ_TARGET_VALUE_JS, SELECT_ALL_CONTENT_JS, SIGNATURE_JS, SNAPSHOT_JS } from "../../src/controller/pageScripts.js";
+import { ARGS_MARKER, CAPTURE_JS, CLICK_RESOLVE_JS, FOCUSED_ELEMENT_JS, FOCUSED_SELECT_KEY_JS, CURSOR_JS, CSS_QUERY_JS, PASSWORD_MASK_JS, READ_TARGET_VALUE_JS, SELECT_ALL_CONTENT_JS, SIGNATURE_JS, SNAPSHOT_JS } from "../../src/controller/pageScripts.js";
 import { BrowserController } from "../../src/controller/controller.js";
 
 /** Runs a page script in the happy-dom document, like page.evaluate would. */
@@ -1158,5 +1158,53 @@ describe("key-by-key typing scripts", () => {
     expect(run(READ_TARGET_VALUE_JS, { text: "123", keys: true }).matches).toBe(true);
     (document.getElementById("c") as HTMLInputElement).value = "";
     expect(run(READ_TARGET_VALUE_JS, { text: "123", keys: true }).matches).toBe(false);
+  });
+});
+
+describe("FOCUSED_ELEMENT_JS", () => {
+  beforeEach(() => {
+    document.body.innerHTML = `<input id="new" aria-label="New todo"><ul aria-label="Todos"><li><label><input type="checkbox"> Write notes</label><button aria-label="Delete Write notes">x</button></li></ul><button class="clear">Clear completed</button><div role="tab" tabindex="0">Settings</div>`;
+  });
+
+  it("names the focused element as the element table does: tag, role, label", () => {
+    (document.querySelector('button[aria-label^="Delete"]') as HTMLElement).focus();
+    expect(run(FOCUSED_ELEMENT_JS, {})).toEqual({ focused: { tag: "button", label: "Delete Write notes" } });
+    (document.querySelector(".clear") as HTMLElement).focus();
+    expect(run(FOCUSED_ELEMENT_JS, {})).toEqual({ focused: { tag: "button", label: "Clear completed" } });
+    (document.querySelector("input[type=checkbox]") as HTMLElement).focus();
+    expect(run(FOCUSED_ELEMENT_JS, {})).toEqual({ focused: { tag: "input", role: "checkbox", label: "Write notes" } });
+    (document.querySelector("[role=tab]") as HTMLElement).focus();
+    expect(run(FOCUSED_ELEMENT_JS, {})).toEqual({ focused: { tag: "div", role: "tab", label: "Settings" } });
+  });
+
+  it("gives the label of a text field, never its value", () => {
+    const input = document.querySelector("#new") as HTMLInputElement;
+    input.value = "secret value";
+    input.focus();
+    const r = run(FOCUSED_ELEMENT_JS, {});
+    expect(r).toEqual({ focused: { tag: "input", role: "text", label: "New todo" } });
+    expect(JSON.stringify(r)).not.toContain("secret value");
+  });
+
+  it("never gives the text of a contenteditable, a textarea or a select", () => {
+    document.body.innerHTML = `<div contenteditable="true" aria-label="Note">token-123</div><div contenteditable="true">token-456</div><textarea placeholder="Your   comment">token-789</textarea><select title="Size"><option>token-abc</option></select>`;
+    const named = (sel: string) => {
+      (document.querySelector(sel) as HTMLElement).focus();
+      return run(FOCUSED_ELEMENT_JS, {});
+    };
+    expect(named("[aria-label=Note]")).toEqual({ focused: { tag: "div", label: "Note" } });
+    expect(named("div:not([aria-label])")).toEqual({ focused: { tag: "div" } });
+    expect(named("textarea")).toEqual({ focused: { tag: "textarea", label: "Your comment" } });
+    expect(named("select")).toEqual({ focused: { tag: "select", label: "Size" } });
+    expect(JSON.stringify([named("[aria-label=Note]"), named("div:not([aria-label])"), named("textarea"), named("select")])).not.toMatch(/token-/);
+    // A wrapping label holds the field: its text and options stay out.
+    document.body.innerHTML = `<label>Bio <textarea>token-bio</textarea></label><label>Country <select><option>token-a</option><option>token-b</option></select></label>`;
+    expect(named("textarea")).toEqual({ focused: { tag: "textarea", label: "Bio" } });
+    expect(named("select")).toEqual({ focused: { tag: "select", label: "Country" } });
+  });
+
+  it("is null when nothing but the body has focus", () => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(run(FOCUSED_ELEMENT_JS, {})).toEqual({ focused: null });
   });
 });

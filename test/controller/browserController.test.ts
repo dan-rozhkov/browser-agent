@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { ARGS_MARKER, FOCUSED_SELECT_KEY_JS } from "../../src/controller/pageScripts.js";
+import { ARGS_MARKER, FOCUSED_ELEMENT_JS, FOCUSED_SELECT_KEY_JS } from "../../src/controller/pageScripts.js";
 import {
   BrowserController,
   AUTOCOMPLETE_SETTLE_MS,
@@ -3168,6 +3168,41 @@ describe("act: press", () => {
     const controller = new BrowserController(makeFakeTarget(page));
     const result = await controller.act({ action: "press", key: "Enter" });
     expect(String((result as { error: string }).error)).toMatch(/CDP/i);
+  });
+
+  describe("the focused element in the result", () => {
+    // A Tab changes no page signature: without `focused` the agent cannot see where the focus went.
+    function setup(focusAnswer: unknown) {
+      const sendCdp = vi.fn((_method: string, _params?: Record<string, unknown>) => Promise.resolve({}));
+      const base = makeFakePage({ sendCdp });
+      const page = makeFakePage({
+        sendCdp,
+        executeJavaScript: vi.fn((code: string) => {
+          if (code === FOCUSED_ELEMENT_JS) return focusAnswer instanceof Error ? Promise.reject(focusAnswer) : Promise.resolve(focusAnswer);
+          return (base.executeJavaScript as (c: string) => Promise<unknown>)(code);
+        }),
+      });
+      return new BrowserController(makeFakeTarget(page));
+    }
+
+    it("names the element that has focus after the key", async () => {
+      const result = await setup({ focused: { tag: "button", label: "Delete Write notes" } }).act({ action: "press", key: "Tab" });
+      expect(result).not.toHaveProperty("error");
+      expect(result.focused).toEqual({ tag: "button", label: "Delete Write notes" });
+    });
+
+    it("is null when only the body has focus", async () => {
+      const result = await setup({ focused: null }).act({ action: "press", key: "Escape" });
+      expect(result.focused).toBeNull();
+    });
+
+    it("is left out when the read fails, and the press still succeeds", async () => {
+      for (const answer of [new Error("context destroyed"), { error: "boom" }, { focused: "button" }]) {
+        const result = await setup(answer).act({ action: "press", key: "Tab" });
+        expect(result).not.toHaveProperty("error");
+        expect(result).not.toHaveProperty("focused");
+      }
+    });
   });
 
   describe("focused dropdown select", () => {

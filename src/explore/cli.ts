@@ -33,6 +33,7 @@ async function main(argv: string[]): Promise<number> {
     ...(parsed.max !== undefined ? { max: parsed.max } : {}),
     ...(parsed.concurrency !== undefined ? { concurrency: parsed.concurrency } : {}),
     ...(context !== undefined ? { context } : {}),
+    ...(parsed.confirmFailures === false ? { confirmFailures: false } : {}),
     signal: abort.signal,
     log: (line) => process.stderr.write(`${line}\n`),
   });
