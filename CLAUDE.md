@@ -76,8 +76,9 @@ them in step when you add an entry point.
   npm does not have the version: fix the cause and re-run the job.
 - Do not run `npm publish` by hand. `prepublishOnly` stops it outside GitHub
   Actions.
-- npm publish runs in the same workflow after a release, and only when the
-  `NPM_TOKEN` secret is set. Without it, consumers install by git tag.
+- npm publish runs in the same workflow after a release, through npm trusted
+  publishing (OIDC from `release.yml`, no `NPM_TOKEN`). If it fails with 404 or
+  403, check the trusted publisher on npmjs.com before anything else.
 
 ## Testing
 

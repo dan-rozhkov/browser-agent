@@ -38,8 +38,8 @@ Install it from the Git repo by tag:
 npm install github:dan-rozhkov/browser-agent#v0.5.0 # x-release-please-version
 ```
 
-When the `NPM_TOKEN` secret is set, releases are also published to npm
-as `@sideform/browser-agent`. `prepare` builds `dist/` on install. Peer dependencies are optional:
+Releases are also published to npm as `@sideform/browser-agent`
+(`npm install @sideform/browser-agent`). A git install runs `prepare`, which builds `dist/`. Peer dependencies are optional:
 `playwright-core` (for `adapters/playwright`) and `ai` (for
 `adapters/ai-sdk`). `zod` is a normal dependency. Node >= 20.
 
@@ -1394,6 +1394,8 @@ change bumps the minor (0.3.0). Consumers pin an exact git tag. Renovate in
 each consumer opens a PR that moves the tag, and automerges a patch bump when
 the consumer's CI is green.
 
-npm publish runs after the release when the `NPM_TOKEN` secret is set.
+npm publish runs after the release from `release.yml` with npm trusted publishing
+(OIDC, no token). The trusted publisher on npmjs.com is `dan-rozhkov/browser-agent`,
+workflow `release.yml`, with "Allow npm publish" on.
 
 Migration of the three pen-editor repos: [docs/migration-plan.md](docs/migration-plan.md).

@@ -27,6 +27,9 @@ jobs:
 
   # Tags made with GITHUB_TOKEN do not start other workflows,
   # so the publish job lives here.
+  # npm trusted publishing: npm checks this workflow's OIDC token against the
+  # trusted publisher set on the package (dan-rozhkov/browser-agent, release.yml).
+  # No NPM_TOKEN secret. Needs npm >= 11.5.1 and `id-token: write`.
   publish:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
@@ -34,26 +37,16 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
-      - name: Check NPM_TOKEN
-        if: ${{ env.NODE_AUTH_TOKEN == '' }}
-        run: echo "::warning::NPM_TOKEN is not set. Skip npm publish. The git tag and GitHub release are done."
       - uses: actions/checkout@v5
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
       - uses: actions/setup-node@v5
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
           cache: npm
+      - run: npm install -g npm@^11.5.1
       # npm ci runs `prepare`, which builds dist/.
       - run: npm ci
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
       - run: npm run lint
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
       - run: npm test
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
       - run: npm publish --provenance --access public
-        if: ${{ env.NODE_AUTH_TOKEN != '' }}
