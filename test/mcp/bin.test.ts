@@ -34,7 +34,7 @@ describe("browser-agent-mcp bin", () => {
     const lines = stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l));
     expect(lines).toHaveLength(2);
     expect(lines[0]).toMatchObject({ id: 1, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } });
-    expect(lines[1].result.tools.length).toBe(11);
+    expect(lines[1].result.tools.length).toBe(12);
     expect(stdout + stderr).not.toContain("secret-token-value");
   }, 30_000);
 });

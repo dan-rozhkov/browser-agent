@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EXPLORE_DEFAULT_MODEL, modelFromEnv } from "../../src/explore/env.js";
+import { EXPLORE_DEFAULT_JUDGE_MODEL, EXPLORE_DEFAULT_MODEL, modelFromEnv } from "../../src/explore/env.js";
 import { parseExploreArgs } from "../../src/explore/args.js";
 
 describe("modelFromEnv", () => {
@@ -15,6 +15,30 @@ describe("modelFromEnv", () => {
     expect(r.model).toMatchObject({ modelId: EXPLORE_DEFAULT_MODEL, provider: expect.stringContaining("openrouter") });
     expect(r.judge).toMatchObject({ modelId: "judge/x" });
     expect(r.providerOptions).toEqual({ openrouter: { reasoning: { effort: "none" } } });
+  });
+
+  it("judges with the default model on OpenRouter when BROWSER_AGENT_JUDGE_MODEL is unset or empty", async () => {
+    for (const env of [{ OPENROUTER_API_KEY: "sk-secret-1" }, { OPENROUTER_API_KEY: "sk-secret-1", BROWSER_AGENT_JUDGE_MODEL: " " }]) {
+      const r = await modelFromEnv(env);
+      expect(r.judgeId).toBe(EXPLORE_DEFAULT_JUDGE_MODEL);
+      expect(r.judge).toMatchObject({ modelId: EXPLORE_DEFAULT_JUDGE_MODEL, provider: expect.stringContaining("openrouter") });
+    }
+    expect(EXPLORE_DEFAULT_JUDGE_MODEL.split("/")[0]).not.toBe(EXPLORE_DEFAULT_MODEL.split("/")[0]);
+  });
+
+  it("runs without a judge for BROWSER_AGENT_JUDGE_MODEL=off, in any case", async () => {
+    for (const off of ["off", " OFF "]) {
+      const r = await modelFromEnv({ OPENROUTER_API_KEY: "sk-secret-1", BROWSER_AGENT_JUDGE_MODEL: off });
+      expect(r.model).toBeDefined();
+      expect(r.judge).toBeUndefined();
+      expect(r.judgeId).toBeUndefined();
+    }
+  });
+
+  it("has no default judge on another base URL, but takes a named one", async () => {
+    const env = { BROWSER_AGENT_API_KEY: "k1", BROWSER_AGENT_BASE_URL: "http://127.0.0.1:1/v1" };
+    expect((await modelFromEnv(env)).judge).toBeUndefined();
+    expect(await modelFromEnv({ ...env, BROWSER_AGENT_JUDGE_MODEL: "local/j" })).toMatchObject({ judgeId: "local/j", judge: { modelId: "local/j" } });
   });
 
   it("turns structured outputs on, so a JSON schema reaches the model", async () => {

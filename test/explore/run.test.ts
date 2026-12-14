@@ -501,6 +501,20 @@ describe.skipIf(!browser)("runExplore: real Chromium", () => {
     expect(readFileSync(r.reportPath!, "utf8")).toContain("nothing was proven");
   });
 
+  it("a pass the judge could not review is inconclusive, not passed", async () => {
+    const { dir, base } = repo();
+    const broken = new MockLanguageModelV3({
+      doGenerate: async () => {
+        throw new Error("provider down");
+      },
+    });
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model: scriptedModel(), judge: broken, url, browser: browser! });
+    const [ok, bug] = r.report.scenarios;
+    expect(ok).toMatchObject({ outcome: "inconclusive", verdict: "pass", reason: expect.stringMatching(/^Judge error: .*provider down.*\. Agent verdict: The list says No todos\.$/), judge: { error: expect.stringContaining("provider down") } });
+    expect(bug).toMatchObject({ outcome: "failed" });
+    expect(r.report.summary).toMatchObject({ passed: 0, failed: 1, inconclusive: 1 });
+  });
+
   it("some passed, some inconclusive: exit 0 with a warning", async () => {
     const { dir, base } = repo();
     const mixed = new MockLanguageModelV3({

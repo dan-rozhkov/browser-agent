@@ -44,6 +44,7 @@ describe("MCP protocol", () => {
       "browse_tabs",
       "browse_find_images",
       "browse_assert",
+      "browse_open_test",
       "save_screenshot",
       "start_recording",
       "stop_recording",

@@ -818,7 +818,10 @@ const count = await agent.extract("how many todos are listed?");   // always liv
   as in the Playwright export (`getByRole` with an exact name, `getByTestId`, `getByLabel` exact...), 5 s per action
   (`replayTimeoutMs`).
 - **`assert(claim)`**: live, a QA run (`qa`, with `judge` when given) checks the claim without changing the page.
-  `passed` passes; anything else throws `AgentAssertionError` with the reason or the outcome. It is cached only when
+  `passed` passes; anything else throws `AgentAssertionError` with the reason or the outcome. A `passed` outcome the
+  judge could not review (`qa.judge` is `{ error }`: timeout, provider error, invalid answer) throws `AgentStepError`
+  and is not cached: an unreviewed pass is not proven. `act` and `extract` have no judge: the test's own checks
+  after them verify their effect. It is cached only when
   the outcome is `passed`, every `qa_assert` check of the run passed and is deterministic (`text`, `element`,
   `value`, `count`, `url`, with a selector or a recorded locator), no check holds a secret param value, the run did
   not act on the page, the run did not read the page (snapshot, read, screenshot, find images) after its last
@@ -865,6 +868,9 @@ Cache file (`<dir>/<scope slug>-<sha256(scope)[:10]>.json`, written after every 
 Commit the files your tests record; delete a file to re-record its test. `StepCache` (`get`, `set`, `delete`,
 `flush`) is the interface for another store.
 
+`attachToOpenTest()` lets the MCP tool `browse_open_test` run a test on its browser and stop on the failing screen;
+see "Open a failing test" under the MCP server.
+
 ## Explore a change (`/explore`)
 
 `browser-agent-explore` tests a pull request the way a QA engineer would. It reads the git diff,
@@ -903,7 +909,10 @@ OPENROUTER_API_KEY=... APP_URL=http://localhost:5173 \
 - Models (`modelFromEnv`): an OpenAI-compatible provider (peer `@ai-sdk/openai-compatible`).
   `BROWSER_AGENT_BASE_URL` (default OpenRouter), `BROWSER_AGENT_API_KEY` or `OPENROUTER_API_KEY`,
   `BROWSER_AGENT_MODEL` (default `deepseek/deepseek-v4.1-flash`, reasoning off on OpenRouter),
-  `BROWSER_AGENT_JUDGE_MODEL` (optional). The key is never printed.
+  `BROWSER_AGENT_JUDGE_MODEL`: the QA judge. Unset or empty on OpenRouter, it is `openai/gpt-6-luna`
+  (`EXPLORE_DEFAULT_JUDGE_MODEL`, another family than the acting model); on another base URL there is no default
+  judge. `off` runs without one. A pass the judge could not review counts as `inconclusive` (reason
+  `Judge error: ...`). The key is never printed.
 
 Output in `--out` (default `.browser-agent/results/explore`). A new run removes only what an earlier run of
 this tool wrote there: `report.json`, `report.md` and the scenario folders that `report.json` lists. Other
@@ -1229,6 +1238,7 @@ Tools:
 | `browse_tabs` | `action`, `tabId?`, `url?` | List, switch, close and open tabs. |
 | `browse_find_images` | `minWidth?`, `minHeight?`, `limit?` | Images on the page. |
 | `browse_assert` | `checks` (1 to 10 `QaCheck`s) | The deterministic checks of `qa_assert` (QA mode): `{ passed, results }`, one result per check. `no_console_errors` / `no_failed_requests` count everything since the browser started. |
+| `browse_open_test` | `file`, `line?` or `name?`, `project?`, `cache?`, `timeoutMs?` | Runs ONE Vitest test of the project on this browser and stops where it failed. See "Open a failing test" below. |
 | `save_screenshot` | `path` (`.png`), `fullPage?` | Writes a PNG of the current page; `path` is relative to the server's working directory and must stay inside it (no `..`, no absolute path elsewhere, no symlinked folder out, and `path` itself must not be a symlink). Returns the path. |
 | `start_recording` | `path` (`.webm`) | Moves the browser to a new context with `recordVideo` (same cookies, storage and URL; in-page state such as an open dialog is lost). Same path rules; `stop_recording` checks again that `path` is not a symlink. |
 | `stop_recording` | none | Closes the recording context, writes the video, and moves back to a context without video on the same URL. Only the first tab of the recording is in the video. |
@@ -1249,6 +1259,99 @@ import { startBrowserAgentMcpServer } from "@sideform/browser-agent/mcp";
 const server = startBrowserAgentMcpServer({ input, output, appUrl, cwd, headless: true });
 await server.closed; // after `input` ends and the browser is closed
 ```
+
+### Open a failing test (`browse_open_test`)
+
+The MCP twin of e2e's `open_session {test: "tests/x.e2e.ts:12"}`: the agent names a test, the server runs it in its
+own browser, and the browser stays on the screen where the test stopped, so the agent can look at it with
+`browse_snapshot` / `browse_screenshot` / `browse_assert`, try things with `browse_act`, fix the code, and call
+`browse_open_test` again.
+
+```jsonc
+// tools/call browse_open_test
+{ "file": "tests/todos.test.ts", "line": 25 }           // any line inside the test (a stack-trace line works)
+{ "file": "tests/todos.test.ts:25" }                     // the same
+{ "file": "tests/todos.test.ts", "name": "marks a todo as done", "cache": "replay" }
+```
+
+Result (text JSON; `isError` only when the run gave no test result):
+
+```jsonc
+{
+  "status": "failed",                                    // passed | failed | error
+  "test": "todos > marks a todo as done",
+  "file": "tests/todos.test.ts:17",                      // where the test starts
+  "failure": {
+    "message": "Error: expected false to be true // Object.is equality",
+    "line": 26,                                          // the line of the test file in the error's stack
+    "step": { "kind": "act", "instruction": "...", "status": "failed", "source": "replay", "error": "..." } // when an agent step failed
+  },
+  "steps": [{ "index": 0, "kind": "act", "instruction": "Add a todo named {title}", "status": "passed", "source": "replay", "ms": 109 }],
+  "warnings": [],
+  "page": { "url": "http://127.0.0.1:5173/", "title": "Todos" },
+  "next": "The browser is on the screen where the test stopped. ...",
+  "snapshot": { "elements": [ ... ], "snapshotId": "..." } // as browse_snapshot returns it
+}
+```
+
+How it works:
+
+1. `vitest list --json --includeTaskLocation <file>` (the project's own Vitest, resolved from the server's working
+   directory) finds the test: with `line`, the nearest test that starts on or above it; with `name`, an exact full
+   name or last segment, else a unique part. Several matches are refused with the list.
+2. The server makes a fresh context with one blank page in its browser (Chromium is relaunched once with a DevTools
+   port on 127.0.0.1 if it has none; a running recording refuses the call), then runs
+   `vitest run <abs file>:<line> --reporter=json --retry=0` in a child process with env `BROWSER_AGENT_OPEN_TEST` = `{ cdpUrl,
+   targetId, stepLog }`. The project's config, global setup and fixtures run as in a normal run.
+3. The project's page fixture calls `attachToOpenTest()`: it connects to the server's browser over CDP
+   (`connectOverCDP`) and returns that page instead of a new one. When the test ends, `detach()` disconnects and the
+   page stays as the test left it, in-page state included (typed text, an open menu), not only URL and storage.
+4. `createAgentTester` appends each step (start, end, source, error) to the step log. The server reads it and Vitest's
+   json report, takes the page back (only now does its controller wrap the page, so during the run the test alone
+   answers dialogs), and returns the result above with a fresh snapshot.
+
+The fixture (Vitest), the one change a project makes:
+
+```ts
+import { attachToOpenTest, createAgentTester, fileStepCache } from "@sideform/browser-agent/test";
+
+export const test = base.extend<{ page: Page; agent: AgentTester }>({
+  page: async ({ browser }, use) => {
+    const attached = await attachToOpenTest();          // null in a normal run
+    const context = attached?.context ?? (await browser.newContext({ baseURL: appUrl }));
+    const page = attached?.page ?? (await context.newPage());
+    await page.goto(appUrl);                             // absolute: an attached context has no baseURL
+    await use(page);
+    if (attached) await attached.detach();               // leave the page open for the MCP server
+    else await context.close();
+  },
+  // agent: createAgentTester({ page, ... }) as before
+});
+```
+
+- **Cache**: agent steps use the step cache as in any run: `cache` sets `BROWSER_AGENT_CACHE` for the child (`auto`,
+  `replay`, `live`), else the server's env decides (default `auto`). `replay` shows exactly what CI sees without a
+  model call; `auto` re-runs a step whose replay fails live (the child gets the server's env, so the model keys) and
+  re-records the cache file, as a normal run would.
+- **App URL and dev server**: the test finds the app the way it always does (its global setup, `APP_URL`); the server
+  passes its env through. Start the dev server before you call the tool: a server that the test's global setup starts
+  stops when the run ends, and the page left open could not reload.
+- **Time**: `timeoutMs` (default 10 min) stops the run (the whole process group); the result then has `status:
+  "error"`, a warning, the step that was running, and the tail of Vitest's output.
+
+Limits:
+
+- Vitest only, and the page fixture must call `attachToOpenTest()`. Without it the test runs on its own browser and
+  the result warns that the page is blank.
+- The attached `context` is the default context Playwright shows over CDP, not the page's real context: it has no
+  `baseURL`, and context-wide calls (`addCookies`, `route`, `addInitScript`, `storageState`, `close`) do not reach the
+  page. Page calls (`page.route`, `page.goto`, locators, `page.on("dialog")`) work.
+- One test per call; only the first test of the run attaches. A popup the page opens stays in the server's context;
+  `context.newPage()` on the attached context opens a tab the server does not see.
+- Retries are off for the run (`--retry=0`): only one attempt can stop on the session's page.
+- The DevTools port listens on 127.0.0.1 from the first `browse_open_test` until the server exits: another local
+  process could drive the test browser. The server checks that the endpoint lists its own page before a run.
+- Closing the server stops a running test (its whole process group) instead of waiting for it.
 
 ## Isomorphism
 

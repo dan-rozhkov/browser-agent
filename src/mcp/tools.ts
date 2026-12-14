@@ -1,6 +1,6 @@
 // The tools of the MCP server: the seven browse tools (run by the package's one executor,
-// `executeBrowseTool`), `browse_assert` (the QA checks of `qa_assert`), `save_screenshot`
-// and `start_recording` / `stop_recording`.
+// `executeBrowseTool`), `browse_assert` (the QA checks of `qa_assert`), `browse_open_test`
+// (one Vitest test run on the session's page), `save_screenshot` and `start_recording` / `stop_recording`.
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { z, type ZodTypeAny } from "zod";
@@ -11,6 +11,7 @@ import { qaAssertDefinition } from "../agent/qa.js";
 import { executeQaAssert } from "../agent/qaChecks.js";
 import { zodToJsonSchema, type JsonSchema } from "./jsonSchema.js";
 import type { BrowserSession } from "./browserSession.js";
+import { runOpenTest, summarizeOpenTest } from "./openTest.js";
 
 export type McpContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 
@@ -52,6 +53,11 @@ export class DiagnosticsHistory {
       const list = output[key];
       if (Array.isArray(list)) for (const v of list) if (typeof v === "string") set.add(v);
     }
+  }
+  /** Forgets what was seen (a new test starts on a fresh page). */
+  clear(): void {
+    this.console.clear();
+    this.requests.clear();
   }
   addChecks(): void {
     // The MCP server keeps no check records: the caller sees each result.
@@ -198,6 +204,65 @@ const TOOLS: McpTool[] = [
     async run(args, ctx) {
       const bridge = await ctx.session.bridge();
       return fromOutput(await executeQaAssert(args, bridge, ctx.history), ctx);
+    },
+  },
+  {
+    name: "browse_open_test",
+    description:
+      "Run ONE test of the project (Vitest, tests that use @sideform/browser-agent/test) in this browser and stop on the screen where it failed. " +
+      "Give `file` (relative to the working directory) and `line` (any line inside the test, e.g. the line of a failing step from a stack trace; `tests/x.test.ts:12` works too) or `name`. " +
+      "The test runs with the project's own Vitest config, global setup and fixtures, on a fresh page of this browser; cached agent steps replay as in a normal run (`cache`, default the env's BROWSER_AGENT_CACHE). " +
+      "Returns the status, the failing step and error with its line, the agent steps with their status, and a snapshot of the page. The browser stays on that page: inspect it with browse_snapshot, browse_screenshot, browse_assert, browse_act, then fix the code and call browse_open_test again. " +
+      "The project's page fixture must call attachToOpenTest(), and the app's dev server should already run (a server the test's global setup starts stops when the run ends).",
+    schema: z.object({
+      file: z.string().min(1).describe("The test file relative to the working directory, e.g. tests/todos.test.ts. `tests/todos.test.ts:12` also gives the line."),
+      line: z.number().int().positive().optional().describe("A line inside the test (its first line or any line in its body). The nearest test that starts on or above it runs."),
+      name: z.string().min(1).optional().describe("The test's name, its full name with describe blocks (\"todos > adds a todo\"), or a unique part of it."),
+      project: z.string().min(1).optional().describe("The Vitest project, when the file is in several."),
+      cache: z.enum(["auto", "replay", "live"]).optional().describe("How agent steps use the step cache: auto (replay, else live), replay (never call a model), live (always call the model). Default: the env's BROWSER_AGENT_CACHE, else auto."),
+      timeoutMs: z.number().int().min(10_000).max(1_800_000).optional().describe("Time limit of the run in ms. Default 600000 (10 min); live agent steps take minutes."),
+    }),
+    async run(args, ctx) {
+      if (ctx.session.isRecording) return failure("browse_open_test: a recording is running. Call stop_recording first.");
+      let released: (() => void) | undefined;
+      let run;
+      try {
+        run = await runOpenTest(
+          {
+            file: String(args.file),
+            ...(typeof args.line === "number" ? { line: args.line } : {}),
+            ...(typeof args.name === "string" ? { name: args.name } : {}),
+            ...(typeof args.project === "string" ? { project: args.project } : {}),
+            ...(typeof args.cache === "string" ? { cache: args.cache as "auto" | "replay" | "live" } : {}),
+            timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : 600_000,
+          },
+          ctx.cwd,
+          async () => {
+            const page = await ctx.session.openTestPage();
+            released = page.release;
+            ctx.history.clear();
+            return page;
+          },
+        );
+      } catch (e) {
+        released?.();
+        return failure(`browse_open_test: ${(e as Error).message}`);
+      }
+      released?.();
+      const summary = summarizeOpenTest(run);
+      // The session's tools take over the page here (the controller is made on first use).
+      const bridge = await ctx.session.bridge();
+      const snapshotOutput = await executeBrowseTool(bridge, "browse_snapshot", {});
+      const snapshot = parseResultObject(snapshotOutput);
+      ctx.history.harvest(snapshot);
+      const next =
+        summary.status === "passed"
+          ? "The test passed. The browser is on its last screen."
+          : "The browser is on the screen where the test stopped. Inspect it (browse_snapshot, browse_screenshot, browse_assert; browse_act changes it), fix the code or the test, then run browse_open_test again.";
+      return {
+        content: [text(JSON.stringify({ ...summary, page: { url: snapshot.url, title: snapshot.title }, next, snapshot }))],
+        ...(summary.status === "error" ? { isError: true } : {}),
+      };
     },
   },
   {
