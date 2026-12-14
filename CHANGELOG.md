@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](https://github.com/dan-rozhkov/browser-agent/compare/v0.5.0...v0.5.1) (2026-12-14)
+
+
+### Features
+
+* **agent:** stop rule in the subagent prompt ([2c5de9b](https://github.com/dan-rozhkov/browser-agent/commit/2c5de9b914064c227c088596d9ea3845b43629bb))
+* **agent:** stop rule in the subagent prompt ([255b115](https://github.com/dan-rozhkov/browser-agent/commit/255b1152a6ac428cd3798599a73161aeddeadcc1))
+
 ## [0.5.0](https://github.com/dan-rozhkov/browser-agent/compare/v0.4.13...v0.5.0) (2026-12-14)
 
 

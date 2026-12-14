@@ -35,7 +35,7 @@ three pen-editor repos move onto this package.
 Install it from the Git repo by tag:
 
 ```bash
-npm install github:dan-rozhkov/browser-agent#v0.5.0 # x-release-please-version
+npm install github:dan-rozhkov/browser-agent#v0.5.1 # x-release-please-version
 ```
 
 Releases are also published to npm as `@sideform/browser-agent`
