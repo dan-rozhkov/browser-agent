@@ -11,6 +11,7 @@ import { runBrowseAgent, type RunBrowseAgentOptions } from "../agent/aiSdk.js";
 import type { BrowseAgentResult } from "../agent/result.js";
 import type { BrowseTrace, BrowseTraceReproAction } from "../shared/trace.js";
 import { stepHash, type CachedCheck, type StepCache, type StepCacheEntry } from "./cache.js";
+import { writeOpenTestLog } from "./openTest.js";
 import { evaluateChecks, isReplayableAction, isReplayableCheck, replayActions, REPLAY_TIMEOUT_MS } from "./replay.js";
 
 export type AgentStepKind = "act" | "assert" | "extract";
@@ -361,17 +362,26 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
 
   const sections = (first: string): string[] => [first, ...(opts.instructions ? [opts.instructions] : [])];
 
-  const timed = async <T>(kind: AgentStepKind, template: string, run: () => Promise<{ value: T; source: "replay" | "live" }>): Promise<T> => {
+  const timed = async <T>(kind: AgentStepKind, template: string, secrets: string[], run: () => Promise<{ value: T; source: "replay" | "live" }>): Promise<T> => {
     const started = Date.now();
+    const index = steps.length;
     let source: "replay" | "live" = "live";
+    // Under the MCP tool browse_open_test: the step log tells it which step the test stopped on.
+    const base = { index, kind, instruction: template, scope: opts.scope };
+    writeOpenTestLog({ phase: "start", ...base });
     try {
       const out = await run();
       source = out.source;
-      steps.push({ kind, instruction: template, source, ms: Date.now() - started, ok: true });
+      const record: AgentStepRecord = { kind, instruction: template, source, ms: Date.now() - started, ok: true };
+      steps.push(record);
+      writeOpenTestLog({ phase: "end", ...base, ok: true, source, ms: record.ms });
       return out.value;
     } catch (error) {
       const s = (error as { source?: "replay" | "live" }).source;
-      steps.push({ kind, instruction: template, source: s ?? source, ms: Date.now() - started, ok: false });
+      const record: AgentStepRecord = { kind, instruction: template, source: s ?? source, ms: Date.now() - started, ok: false };
+      steps.push(record);
+      const message = safeMessage(error instanceof Error ? error.message : String(error), secrets);
+      writeOpenTestLog({ phase: "end", ...base, ok: false, source: record.source, ms: record.ms, error: message });
       throw error;
     }
   };
@@ -385,7 +395,7 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
     const instruction = fillInstruction(template, params);
     const secrets = secretValues(params);
     const step = { kind: "act" as const, instruction: template };
-    return timed("act", template, async () => {
+    return timed("act", template, secrets, async () => {
       if (mode !== "live" && cache) {
         const entry = await cache.get(opts.scope, key);
         if (entry && entry.kind === "act") {
@@ -428,7 +438,7 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
     const claim = fillInstruction(template, params);
     const secrets = secretValues(params);
     const step = { kind: "assert" as const, instruction: template };
-    return timed("assert", template, async () => {
+    return timed("assert", template, secrets, async () => {
       if (mode !== "live" && cache) {
         const entry = await cache.get(opts.scope, key);
         if (entry && entry.kind === "assert") {
@@ -474,7 +484,7 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
     const question = fillInstruction(template, params);
     const secrets = secretValues(params);
     const step = { kind: "extract" as const, instruction: template };
-    return timed("extract", template, async () => {
+    return timed("extract", template, secrets, async () => {
       if (mode === "replay") throw from(new AgentStepError(safeMessage(`extract "${template}": extract always runs live; it cannot run in mode replay`, secrets), step), "replay");
       const goal = `Answer this question about the current page WITHOUT changing anything: ${question}\nGive only the answer as plain text, with no preamble.`;
       const { result } = await live("extract", template, goal, { prompt: { principal: "an automated end-to-end test", sections: sections(READ_ONLY_SECTION) } });

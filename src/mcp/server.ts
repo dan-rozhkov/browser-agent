@@ -16,7 +16,8 @@ const SERVER_INFO = { name: "browser-agent", version: "1.0.0" };
 const INSTRUCTIONS =
   "A live browser on the app under test. Start with browse_open (no url opens the app; a path like /settings opens on the app). " +
   "Act on the returned snapshot with browse_act by index, look with browse_screenshot, check results with browse_assert, " +
-  "and keep evidence with save_screenshot or start_recording/stop_recording (paths are relative to the working directory).";
+  "and keep evidence with save_screenshot or start_recording/stop_recording (paths are relative to the working directory). " +
+  "To fix a failing test, browse_open_test {file: \"tests/x.test.ts\", line: 12} runs it in this browser and stops on the screen where it failed.";
 
 export interface BrowserAgentMcpOptions {
   input: Readable;

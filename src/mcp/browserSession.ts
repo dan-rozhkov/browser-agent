@@ -2,6 +2,7 @@
 // browser tool call, one context, one controller. A recording swaps the context for one
 // with `recordVideo` (cookies, storage and the URL carry over) and back again.
 import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Browser, BrowserContext, LaunchOptions, Page } from "playwright-core";
@@ -23,8 +24,19 @@ const VIEWPORT = { width: 1280, height: 720 };
 interface Live {
   browser: Browser;
   context: BrowserContext;
-  target: PlaywrightTarget;
-  bridge: BrowserBridge;
+  /** The CDP endpoint, when the browser was launched with one (`browse_open_test` needs it). */
+  cdpUrl?: string;
+  /** The controller over `context`; made on first use (a page handed to a test is not wrapped until the test is done). */
+  wrapped?: { target: PlaywrightTarget; bridge: BrowserBridge };
+}
+
+/** A page made for a test run in another process: it reaches the page over CDP by target id. */
+export interface OpenTestPage {
+  cdpUrl: string;
+  targetId: string;
+  page: Page;
+  /** Call when the test process is done: the session's own tools take over the page. */
+  release(): void;
 }
 
 interface Recording {
@@ -41,6 +53,19 @@ async function saveVideo(video: { saveAs(path: string): Promise<void> }, path: s
 
 function isPlaywrightPage(value: unknown): value is Page {
   return !!value && typeof value === "object" && typeof (value as { screenshot?: unknown }).screenshot === "function" && typeof (value as { url?: unknown }).url === "function";
+}
+
+/** A free TCP port on 127.0.0.1 (for Chromium's DevTools endpoint). */
+function freePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      const port = typeof address === "object" && address ? address.port : 0;
+      server.close(() => (port > 0 ? resolvePort(port) : reject(new Error("no free port"))));
+    });
+  });
 }
 
 /** A URL worth reopening after a context swap (not `about:blank`). */
@@ -62,14 +87,19 @@ export class BrowserSession {
 
   /** The bridge of the live browser; launches it on the first call. */
   async bridge(): Promise<BrowserBridge> {
-    return (await this.ensure()).bridge;
+    return this.wrapped(await this.ensure()).bridge;
+  }
+
+  private wrapped(live: Live): { target: PlaywrightTarget; bridge: BrowserBridge } {
+    live.wrapped ??= this.wrap(live.context);
+    return live.wrapped;
   }
 
   /** The Playwright page the controller treats as current (the last page of the context as a fallback). */
   async currentPage(): Promise<Page> {
     const live = await this.ensure();
     // `PlaywrightTarget.currentPage()` is a handle that keeps its Playwright page in `page`.
-    const handle = live.target.currentPage() as unknown as { page?: unknown } | null;
+    const handle = this.wrapped(live).target.currentPage() as unknown as { page?: unknown } | null;
     if (handle && isPlaywrightPage(handle.page) && !handle.page.isClosed()) return handle.page;
     const pages = live.context.pages().filter((p) => !p.isClosed());
     return pages[pages.length - 1] ?? (await live.context.newPage());
@@ -84,7 +114,7 @@ export class BrowserSession {
     return this.starting;
   }
 
-  private async launch(): Promise<Live> {
+  private async launch(cdp = false): Promise<Live> {
     let chromium: typeof import("playwright-core").chromium;
     try {
       ({ chromium } = await import("playwright-core"));
@@ -93,11 +123,14 @@ export class BrowserSession {
     }
     const headless = this.opts.headless !== false;
     this.opts.log?.(`launching Chromium (${headless ? "headless" : "headed"})`);
-    const browser = await chromium.launch({ ...this.opts.launchOptions, headless });
+    const port = cdp ? await freePort() : undefined;
+    const launchOptions = { ...this.opts.launchOptions, headless };
+    if (port !== undefined) launchOptions.args = [...(launchOptions.args ?? []), `--remote-debugging-port=${port}`];
+    const browser = await chromium.launch(launchOptions);
     try {
       const context = await browser.newContext({ viewport: VIEWPORT });
       await context.newPage();
-      this.live = this.wrap(browser, context);
+      this.live = { browser, context, ...(port !== undefined ? { cdpUrl: `http://127.0.0.1:${port}` } : {}) };
       return this.live;
     } catch (e) {
       await browser.close().catch(() => undefined);
@@ -105,11 +138,45 @@ export class BrowserSession {
     }
   }
 
-  private wrap(browser: Browser, context: BrowserContext): Live {
+  private wrap(context: BrowserContext): { target: PlaywrightTarget; bridge: BrowserBridge } {
     const target = new PlaywrightTarget(context);
     // No cursor overlay: the app under test should look as a user sees it.
     const bridge = controllerBridge(new BrowserController(target, { cursor: false }));
-    return { browser, context, target, bridge };
+    return { target, bridge };
+  }
+
+  /**
+   * A fresh context with one blank page for a test that runs in another process (`browse_open_test`).
+   * The browser is relaunched with a DevTools endpoint on 127.0.0.1 when it has none. The old context
+   * is closed. Until `release()`, the page has no controller (its dialog policy would answer the test's
+   * dialogs) and a no-op `dialog` listener (else this Playwright would dismiss every dialog first).
+   */
+  async openTestPage(): Promise<OpenTestPage> {
+    if (this.recording) throw new Error("A recording is running. Call stop_recording first.");
+    if (this.closed) throw new Error("The browser session is closed.");
+    let live = this.live ?? (this.starting ? await this.starting : null);
+    if (!live?.cdpUrl) {
+      if (live) {
+        this.opts.log?.("relaunching Chromium with a DevTools endpoint for browse_open_test");
+        this.live = null;
+        await live.browser.close().catch(() => undefined);
+      }
+      this.starting = this.launch(true).finally(() => {
+        this.starting = null;
+      });
+      live = await this.starting;
+    }
+    const context = await live.browser.newContext({ viewport: VIEWPORT });
+    const page = await context.newPage();
+    const ignore = () => undefined;
+    page.on("dialog", ignore);
+    const cdp = await context.newCDPSession(page);
+    const { targetInfo } = (await cdp.send("Target.getTargetInfo")) as { targetInfo: { targetId: string } };
+    await cdp.detach().catch(() => undefined);
+    const old = live.context;
+    this.live = { browser: live.browser, context, cdpUrl: live.cdpUrl! };
+    await old.close().catch(() => undefined);
+    return { cdpUrl: live.cdpUrl!, targetId: targetInfo.targetId, page, release: () => page.off("dialog", ignore) };
   }
 
   /**
@@ -127,7 +194,7 @@ export class BrowserSession {
     });
     const page = await context.newPage();
     const old = live.context;
-    this.live = this.wrap(live.browser, context);
+    this.live = { browser: live.browser, context, ...(live.cdpUrl ? { cdpUrl: live.cdpUrl } : {}), wrapped: this.wrap(context) };
     if (reopenable(url)) await page.goto(url, { waitUntil: "load", timeout: 30_000 }).catch(() => undefined);
     await old.close().catch(() => undefined);
     return page;
