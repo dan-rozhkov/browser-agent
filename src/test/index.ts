@@ -29,3 +29,11 @@ export {
   type CachedCheck,
 } from "./cache.js";
 export { REPLAY_TIMEOUT_MS } from "./replay.js";
+export {
+  attachToOpenTest,
+  openTestSpec,
+  OPEN_TEST_ENV,
+  type OpenTestAttachment,
+  type OpenTestSpec,
+  type OpenTestLogRecord,
+} from "./openTest.js";

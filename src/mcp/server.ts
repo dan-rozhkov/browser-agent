@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { LaunchOptions } from "playwright-core";
 import { BrowserSession } from "./browserSession.js";
+import { stopOpenTestRuns } from "./openTest.js";
 import { DiagnosticsHistory, callTool, hasTool, listTools, type McpToolContext } from "./tools.js";
 
 /** Protocol versions this server speaks; a client's version from this list is echoed, else the first. */
@@ -16,7 +17,8 @@ const SERVER_INFO = { name: "browser-agent", version: "1.0.0" };
 const INSTRUCTIONS =
   "A live browser on the app under test. Start with browse_open (no url opens the app; a path like /settings opens on the app). " +
   "Act on the returned snapshot with browse_act by index, look with browse_screenshot, check results with browse_assert, " +
-  "and keep evidence with save_screenshot or start_recording/stop_recording (paths are relative to the working directory).";
+  "and keep evidence with save_screenshot or start_recording/stop_recording (paths are relative to the working directory). " +
+  "To fix a failing test, browse_open_test {file: \"tests/x.test.ts\", line: 12} runs it in this browser and stops on the screen where it failed.";
 
 export interface BrowserAgentMcpOptions {
   input: Readable;
@@ -152,6 +154,8 @@ export function startBrowserAgentMcpServer(opts: BrowserAgentMcpOptions): Browse
   const close = (): Promise<void> => {
     closing ??= (async () => {
       lines.close();
+      // A browse_open_test run can take minutes: stop it rather than wait for it.
+      stopOpenTestRuns();
       await Promise.allSettled([...pending]);
       await session.close();
       log("closed");
