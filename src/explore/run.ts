@@ -553,8 +553,10 @@ async function runScenario(run: ScenarioRun): Promise<ExploreScenarioReport> {
     if (failedAgain) {
       // Failed again: a defect of the app, or a wrong expectation of the plan (it fails every time too).
       // Two independent answers; only two `scenario` answers lower the finding (one wrong answer must not hide a defect).
-      const ask = () =>
+      // The second answer is sampled (temperature 1), so the two do not repeat one deterministic mistake.
+      const ask = (_: unknown, i: number) =>
         triageFailure({
+          ...(i > 0 ? { temperature: 1 } : {}),
           model: run.judge ?? run.model,
           input: { goal: sc.goal, checks: sc.checks, change: run.change, first: { ...(first.reason !== undefined ? { reason: first.reason } : {}), steps: first.repro }, again: { ...(failedAgain.reason !== undefined ? { reason: failedAgain.reason } : {}), steps: failedAgain.repro } },
           ...(run.judge ? {} : run.providerOptions ? { providerOptions: run.providerOptions } : {}),
@@ -568,7 +570,8 @@ async function runScenario(run: ScenarioRun): Promise<ExploreScenarioReport> {
       const impossible = answers.every((a) => "cause" in a && a.cause === "scenario")
         ? sc.checks.filter((c) => answers.every((a) => "expected" in a && a.expected?.includes(c)))
         : [];
-      if (impossible.length > 0 && !stopped(opts.signal)) {
+      // At least one check must stay: a run without checks has nothing left to fail.
+      if (impossible.length > 0 && impossible.length < sc.checks.length && !stopped(opts.signal)) {
         const rest = { ...sc, checks: sc.checks.filter((c) => !impossible.includes(c)) };
         run.log(`explore: failed       ${id}  re-running without ${impossible.length} impossible check(s)`);
         const again = await runAttempt(run, join(dir, "recheck"), `${id}/recheck/`, "recheck", rest);

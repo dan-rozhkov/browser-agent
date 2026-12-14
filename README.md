@@ -895,7 +895,8 @@ OPENROUTER_API_KEY=... APP_URL=http://localhost:5173 \
   each). An answer puts it on the scenario only when it quotes, word for word, checks of that scenario that
   its own steps make impossible (tick both todos, clear completed, expect both to stay: such a scenario
   fails every run). When both answers do, the scenario runs once more without the checks they both quote
-  (`recheck`, files in `<id>/recheck/`). Only when that run passes is the scenario `inconclusive`, with a
+  (`recheck`, files in `<id>/recheck/`; not when they quote every check: then the finding stays). The second
+  answer is sampled at temperature 1. Only when that run passes is the scenario `inconclusive`, with a
   reason that starts `Not a defect`; a defect on another check still fails it. A triage error keeps the
   finding. The deciding answer is in `triage`.
 - `--no-confirm` (`confirmFailures: false`) skips both and reports the first failure as is.

@@ -94,6 +94,8 @@ export interface TriageOptions {
   signal?: AbortSignal;
   /** Deadline of the request. Default `EXPLORE_TRIAGE_TIMEOUT_MS`. */
   timeoutMs?: number;
+  /** Sampling temperature. Default: the provider's. */
+  temperature?: number;
 }
 
 /** Never throws: a provider error or an answer outside the schema is `{ error }`, and the finding then stays. */
@@ -104,6 +106,7 @@ export async function triageFailure(opts: TriageOptions): Promise<ExploreTriage>
       output: Output.object({ schema: exploreTriageSchema }),
       instructions: EXPLORE_TRIAGE_SYSTEM,
       prompt: buildTriagePrompt(opts.input),
+      ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
       ...(opts.providerOptions ? { providerOptions: opts.providerOptions as never } : {}),
       abortSignal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs ?? EXPLORE_TRIAGE_TIMEOUT_MS)]) : AbortSignal.timeout(opts.timeoutMs ?? EXPLORE_TRIAGE_TIMEOUT_MS),
     });

@@ -328,6 +328,7 @@ describe.skipIf(!browser)("runExplore: real Chromium", () => {
     expect(ok!.triage).toBeUndefined();
     const triageCalls = judge.doGenerateCalls.filter(isTriage);
     expect(triageCalls).toHaveLength(2); // two independent answers
+    expect(triageCalls.map((c) => c.temperature)).toEqual([undefined, 1]); // the second answer is sampled
     const triagePrompt = JSON.stringify(triageCalls[0]!.prompt);
     expect(triagePrompt).toContain("Adds a Clear button to the todo list.");
     expect(triagePrompt).toContain("Issue: add a Clear button.");
@@ -472,6 +473,12 @@ describe.skipIf(!browser)("runExplore: real Chromium", () => {
     const still = await runExplore({ changedSince: base, cwd: dir, env: {}, model: model(true), judge: judgeModel("scenario"), url, browser: browser! });
     expect(still.exitCode).toBe(1);
     expect(still.report.scenarios[1]).toMatchObject({ outcome: "failed", reason: "After a reload the cleared todos are back.", recheck: { outcome: "failed" } });
+
+    // Both answers quote every check: no run is left to test anything, so there is no recheck and the finding stays.
+    const all = await runExplore({ changedSince: base, cwd: dir, env: {}, model: scriptedModel(), judge: judgeModel("scenario"), url, browser: browser! });
+    expect(all.exitCode).toBe(1);
+    expect(all.report.scenarios[1]).toMatchObject({ outcome: "failed", triage: { cause: "scenario", expected: ["The list stays empty after a reload"] } });
+    expect(all.report.scenarios[1]!.recheck).toBeUndefined();
 
     // No judge: the acting model triages. Its answer here does not fit the schema: the finding stays, no recheck.
     const noJudge = await runExplore({ changedSince: base, cwd: dir, env: {}, model: scriptedModel(), url, browser: browser! });

@@ -3566,7 +3566,13 @@ export const FOCUSED_ELEMENT_JS = `(() => {
   // aria-label, its <label>, its placeholder or title. Other elements use the element table's label.
   function fieldName(el) {
     var parts = [el.getAttribute("aria-label")];
-    if (el.labels) for (var li = 0; li < el.labels.length; li++) parts.push(el.labels[li].textContent);
+    // A wrapping <label> holds the field itself: read a clone without its controls, as baseLabelOf does.
+    if (el.labels) for (var li = 0; li < el.labels.length; li++) {
+      var clone = el.labels[li].cloneNode(true);
+      var inner = clone.querySelectorAll("input, select, textarea, button, [contenteditable]");
+      for (var ci = 0; ci < inner.length; ci++) inner[ci].remove();
+      parts.push(clone.textContent);
+    }
     parts.push(el.getAttribute("placeholder"), el.getAttribute("title"));
     for (var pi = 0; pi < parts.length; pi++) {
       var v = (parts[pi] || "").trim().replace(/\\s+/g, " ");

@@ -1197,6 +1197,10 @@ describe("FOCUSED_ELEMENT_JS", () => {
     expect(named("textarea")).toEqual({ focused: { tag: "textarea", label: "Your comment" } });
     expect(named("select")).toEqual({ focused: { tag: "select", label: "Size" } });
     expect(JSON.stringify([named("[aria-label=Note]"), named("div:not([aria-label])"), named("textarea"), named("select")])).not.toMatch(/token-/);
+    // A wrapping label holds the field: its text and options stay out.
+    document.body.innerHTML = `<label>Bio <textarea>token-bio</textarea></label><label>Country <select><option>token-a</option><option>token-b</option></select></label>`;
+    expect(named("textarea")).toEqual({ focused: { tag: "textarea", label: "Bio" } });
+    expect(named("select")).toEqual({ focused: { tag: "select", label: "Country" } });
   });
 
   it("is null when nothing but the body has focus", () => {
