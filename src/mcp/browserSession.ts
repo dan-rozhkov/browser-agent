@@ -173,6 +173,17 @@ export class BrowserSession {
     const cdp = await context.newCDPSession(page);
     const { targetInfo } = (await cdp.send("Target.getTargetInfo")) as { targetInfo: { targetId: string } };
     await cdp.detach().catch(() => undefined);
+    // The port came from freePort(), which another process could have taken before Chromium bound it:
+    // the endpoint must list this page, or the test would attach to someone else's browser.
+    const listed = await fetch(`${live.cdpUrl}/json/list`, { signal: AbortSignal.timeout(5000) })
+      .then((r) => r.json() as Promise<{ id?: string }[]>)
+      .catch(() => []);
+    if (!Array.isArray(listed) || !listed.some((t) => t.id === targetInfo.targetId)) {
+      await context.close().catch(() => undefined);
+      // The next call relaunches with another port.
+      delete live.cdpUrl;
+      throw new Error("The browser's DevTools endpoint does not answer for this browser (its port may be taken). Try again.");
+    }
     const old = live.context;
     this.live = { browser: live.browser, context, cdpUrl: live.cdpUrl! };
     await old.close().catch(() => undefined);

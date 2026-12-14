@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { LaunchOptions } from "playwright-core";
 import { BrowserSession } from "./browserSession.js";
+import { stopOpenTestRuns } from "./openTest.js";
 import { DiagnosticsHistory, callTool, hasTool, listTools, type McpToolContext } from "./tools.js";
 
 /** Protocol versions this server speaks; a client's version from this list is echoed, else the first. */
@@ -153,6 +154,8 @@ export function startBrowserAgentMcpServer(opts: BrowserAgentMcpOptions): Browse
   const close = (): Promise<void> => {
     closing ??= (async () => {
       lines.close();
+      // A browse_open_test run can take minutes: stop it rather than wait for it.
+      stopOpenTestRuns();
       await Promise.allSettled([...pending]);
       await session.close();
       log("closed");

@@ -1281,7 +1281,7 @@ How it works:
    name or last segment, else a unique part. Several matches are refused with the list.
 2. The server makes a fresh context with one blank page in its browser (Chromium is relaunched once with a DevTools
    port on 127.0.0.1 if it has none; a running recording refuses the call), then runs
-   `vitest run <file>:<line> --reporter=json` in a child process with env `BROWSER_AGENT_OPEN_TEST` = `{ cdpUrl,
+   `vitest run <abs file>:<line> --reporter=json --retry=0` in a child process with env `BROWSER_AGENT_OPEN_TEST` = `{ cdpUrl,
    targetId, stepLog }`. The project's config, global setup and fixtures run as in a normal run.
 3. The project's page fixture calls `attachToOpenTest()`: it connects to the server's browser over CDP
    (`connectOverCDP`) and returns that page instead of a new one. When the test ends, `detach()` disconnects and the
@@ -1328,7 +1328,10 @@ Limits:
   page. Page calls (`page.route`, `page.goto`, locators, `page.on("dialog")`) work.
 - One test per call; only the first test of the run attaches. A popup the page opens stays in the server's context;
   `context.newPage()` on the attached context opens a tab the server does not see.
-- The DevTools port listens on 127.0.0.1 while the browser runs: another local process could drive the test browser.
+- Retries are off for the run (`--retry=0`): only one attempt can stop on the session's page.
+- The DevTools port listens on 127.0.0.1 from the first `browse_open_test` until the server exits: another local
+  process could drive the test browser. The server checks that the endpoint lists its own page before a run.
+- Closing the server stops a running test (its whole process group) instead of waiting for it.
 
 ## Isomorphism
 
