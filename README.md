@@ -875,7 +875,7 @@ Design: `docs/specs/2026-12-13-explore-cli-design.md`.
 ```bash
 OPENROUTER_API_KEY=... APP_URL=http://localhost:5173 \
   npx browser-agent-explore --changed-since origin/main [--url <url>] [--out <dir>] \
-  [--max 5] [--concurrency 3] [--context issue.md]
+  [--max 5] [--concurrency 3] [--context issue.md] [--no-confirm]
 ```
 
 - Diff: `git diff <ref>...HEAD`, else `git diff <ref>`. Lockfiles, `.browser-agent/`, `.e2e/`, `dist/`
@@ -886,6 +886,19 @@ OPENROUTER_API_KEY=... APP_URL=http://localhost:5173 \
   A change no user can see (or a diff of only dropped files) ends `skipped`: no browser, exit 0.
 - Runs: one isolated browser context per scenario (`playwrightContexts`), `--concurrency` at once,
   `runBrowseAgent(goal + checks, { url, qa: { judge, onScreenshot }, trace })`.
+- Confirmation: a scenario that failed runs again, in a fresh context, before it counts as a finding: up
+  to two re-runs (`reruns`, files in `<id>/rerun-<n>/`). A failure that comes back in either is confirmed.
+  One that both re-runs pass is `inconclusive` with a reason that starts `Not reproduced:` (a wrong step of
+  the agent, such as a key pressed on the wrong focus, or an intermittent defect: read it). It does not
+  count as a pass: a run where nothing else passed ends with exit 2.
+- Triage: a confirmed failure is triaged twice, independently, by the judge (else the acting model, 60 s
+  each). An answer puts it on the scenario only when it quotes, word for word, checks of that scenario that
+  its own steps make impossible (tick both todos, clear completed, expect both to stay: such a scenario
+  fails every run). When both answers do, the scenario runs once more without the checks they both quote
+  (`recheck`, files in `<id>/recheck/`). Only when that run passes is the scenario `inconclusive`, with a
+  reason that starts `Not a defect`; a defect on another check still fails it. A triage error keeps the
+  finding. The deciding answer is in `triage`.
+- `--no-confirm` (`confirmFailures: false`) skips both and reports the first failure as is.
 - Models (`modelFromEnv`): an OpenAI-compatible provider (peer `@ai-sdk/openai-compatible`).
   `BROWSER_AGENT_BASE_URL` (default OpenRouter), `BROWSER_AGENT_API_KEY` or `OPENROUTER_API_KEY`,
   `BROWSER_AGENT_MODEL` (default `deepseek/deepseek-v4.1-flash`, reasoning off on OpenRouter),

@@ -42,6 +42,8 @@ describe("parseExploreArgs", () => {
       concurrency: 4,
       contextFile: "c.md",
     });
+    expect(parseExploreArgs(["--changed-since", "m"])).toEqual({ changedSince: "m" });
+    expect(parseExploreArgs(["--changed-since", "m", "--no-confirm"])).toEqual({ changedSince: "m", confirmFailures: false });
   });
 
   it("rejects bad input", () => {

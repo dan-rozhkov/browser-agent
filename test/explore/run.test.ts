@@ -47,7 +47,22 @@ function scriptedModel(plan: unknown = PLAN) {
     },
   });
 }
-const judgeModel = () => new MockLanguageModelV3({ doGenerate: async () => text(JSON.stringify({ verdict: "pass", reason: "The page shows No todos." })) });
+/** True for the triage request of a confirmed failure (its system prompt). */
+const isTriage = (options: { prompt: unknown }) => JSON.stringify(options.prompt).includes("You review a failed exploratory test");
+const judgeModel = (cause: "app" | "scenario" = "app") =>
+  new MockLanguageModelV3({
+    doGenerate: async (options) =>
+      isTriage(options)
+        ? text(
+            JSON.stringify({
+              walkthrough: "Clear empties the list; a reload keeps it empty.",
+              reason: cause === "app" ? "The steps follow the scenario and the todos come back after a reload." : "The scenario expects a cleared todo to stay.",
+              // A scenario answer must quote one of the scenario's checks; the app answer quotes none.
+              impossibleExpected: cause === "app" ? "" : "- the list stays empty after a reload",
+            }),
+          )
+        : text(JSON.stringify({ verdict: "pass", reason: "The page shows No todos." })),
+  });
 
 const PAGE = `<!doctype html><title>Todos</title><h1>Todos</h1>
 <ul id="list"><li>Buy milk</li></ul><button type="button" onclick="document.getElementById('list').innerHTML='<li>No todos</li>'">Clear</button>
@@ -302,6 +317,21 @@ describe.skipIf(!browser)("runExplore: real Chromium", () => {
     expect(bug!.judge).toBeUndefined(); // the judge reviews passes only
     expect(ok!.consoleErrors.join()).toContain("todo store failed to load");
     expect(bug!.repro).toEqual([`Open ${url}`, "Read the page", 'Click "Clear"']);
+    // A real defect fails again on the re-run: it stays a finding, with the re-run as evidence.
+    expect(ok!.reruns).toBeUndefined();
+    expect(bug!.reruns).toHaveLength(1); // failed again on the first re-run: confirmed, no second re-run
+    expect(bug!.reruns![0]).toMatchObject({ outcome: "failed", reason: "After a reload the cleared todos are back.", steps: 3, files: { trace: "02-clear-survives-a-reload/rerun-1/trace.json" } });
+    expect(bug!.reruns![0]!.files.finalScreenshot).toMatch(/^02-clear-survives-a-reload\/rerun-1\/final\./);
+    expect(existsSync(join(r.outDir, bug!.reruns![0]!.files.trace!))).toBe(true);
+    // The triage (the judge model here) saw both runs and the change, and named the app: the finding stays.
+    expect(bug!.triage).toEqual({ cause: "app", reason: "The steps follow the scenario and the todos come back after a reload." });
+    expect(ok!.triage).toBeUndefined();
+    const triageCalls = judge.doGenerateCalls.filter(isTriage);
+    expect(triageCalls).toHaveLength(2); // two independent answers
+    const triagePrompt = JSON.stringify(triageCalls[0]!.prompt);
+    expect(triagePrompt).toContain("Adds a Clear button to the todo list.");
+    expect(triagePrompt).toContain("Issue: add a Clear button.");
+    expect(triagePrompt).toContain("<re-run>");
 
     for (const sc of report.scenarios) {
       expect(sc.files.finalScreenshot).toMatch(new RegExp(`^${sc.id}/final\\.(png|jpg|webp)$`));
@@ -324,6 +354,7 @@ describe.skipIf(!browser)("runExplore: real Chromium", () => {
     expect(md).toContain('3. Click "Clear"');
     expect(md).toContain("todo store failed to load");
     expect(md).toContain("(02-clear-survives-a-reload/final.");
+    expect(md).toContain("Re-run 1 to confirm the failure: failed. After a reload the cleared todos are back. ([final screenshot](02-clear-survives-a-reload/rerun-1/final.");
     expect(logs.some((l) => l.includes("failed") && l.includes("02-clear-survives-a-reload"))).toBe(true);
 
     // A second run in the same folder replaces the scenario folders of the first.
@@ -331,6 +362,122 @@ describe.skipIf(!browser)("runExplore: real Chromium", () => {
     expect(again.exitCode).toBe(0);
     expect(again.report.status).toBe("passed");
     expect(readdirSync(r.outDir).sort()).toEqual(["01-clear-empties-the-list", "report.json", "report.md"]);
+  });
+
+  it("a failure that the re-run does not reproduce is inconclusive, not a finding", async () => {
+    const { dir, base } = repo();
+    // The first run of the flaky scenario fails (the agent's own wrong step); the re-run passes.
+    let flakyVerdicts = 0;
+    const model = new MockLanguageModelV3({
+      doGenerate: async (options) => {
+        if (!options.tools?.length) return text(JSON.stringify({ ...PLAN, scenarios: [PLAN.scenarios[0], { title: "Clear by keyboard", goal: "[flaky] Tab to Clear and press Enter.", checks: ["The page says No todos"] }] }));
+        const prompt = options.prompt as { role: string }[];
+        if (!prompt.some((m) => m.role === "tool")) return call("r", "browse_read", {});
+        if (!JSON.stringify(prompt).includes("[flaky]")) return call("v", "qa_verdict", { verdict: "pass", reason: "Fine." });
+        return call("v", "qa_verdict", flakyVerdicts++ === 0 ? { verdict: "fail", reason: "Enter on the focused element deleted a todo." } : { verdict: "pass", reason: "The list says No todos." });
+      },
+    });
+    const logs: string[] = [];
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model, url, browser: browser!, log: (l) => logs.push(l) });
+    expect(flakyVerdicts).toBe(3); // the first run and two re-runs
+    expect(r.exitCode).toBe(0);
+    expect(r.report.status).toBe("passed");
+    expect(r.report.summary).toMatchObject({ passed: 1, failed: 0, inconclusive: 1 });
+    const flaky = r.report.scenarios[1]!;
+    expect(flaky).toMatchObject({ outcome: "inconclusive", verdict: "fail", reruns: [{ outcome: "passed", reason: "The list says No todos." }, { outcome: "passed" }] });
+    expect(flaky.triage).toBeUndefined();
+    expect(flaky.reason).toMatch(/^Not reproduced: .*First run: Enter on the focused element deleted a todo\.$/);
+    expect(logs.some((l) => l.includes("re-running to confirm"))).toBe(true);
+    expect(readFileSync(r.reportPath!, "utf8")).toContain("Re-run 2 to confirm the failure: passed");
+
+    // The only scenario, not reproduced: nothing passed, so nothing was proven (exit 2), and the message says why.
+    flakyVerdicts = 0;
+    const alone = new MockLanguageModelV3({
+      doGenerate: async (options) =>
+        !options.tools?.length ? text(JSON.stringify({ ...PLAN, scenarios: [{ title: "Clear by keyboard", goal: "[flaky] Tab to Clear and press Enter.", checks: ["x"] }] })) : model.doGenerate(options),
+    });
+    const single = await runExplore({ changedSince: base, cwd: dir, env: {}, model: alone, url, browser: browser! });
+    expect(single.report.summary).toMatchObject({ total: 1, passed: 0, inconclusive: 1 });
+    expect(single.exitCode).toBe(2);
+    expect(single.report.message).toMatch(/failed once and passed both re-runs: not reproduced, maybe an intermittent defect/);
+
+    // Without the confirmation the first failure is the finding.
+    flakyVerdicts = 0;
+    const once = await runExplore({ changedSince: base, cwd: dir, env: {}, model, url, browser: browser!, confirmFailures: false });
+    expect(flakyVerdicts).toBe(1);
+    expect(once.exitCode).toBe(1);
+    expect(once.report.scenarios[1]).toMatchObject({ outcome: "failed", reason: "Enter on the focused element deleted a todo." });
+    expect(once.report.scenarios[1]!.reruns).toBeUndefined();
+  });
+
+  it("a failure that comes back on the second re-run is confirmed; one `scenario` vote of two keeps the finding", async () => {
+    const { dir, base } = repo();
+    // fail, pass, fail: the defect is intermittent but real.
+    const verdicts = [false, true, false];
+    let n = 0;
+    const model = new MockLanguageModelV3({
+      doGenerate: async (options) => {
+        if (!options.tools?.length) return text(JSON.stringify({ ...PLAN, scenarios: [PLAN.scenarios[0], { title: "Sometimes", goal: "[sometimes] Clear twice.", checks: ["The page says No todos"] }] }));
+        const prompt = options.prompt as { role: string }[];
+        if (!prompt.some((m) => m.role === "tool")) return call("r", "browse_read", {});
+        if (!JSON.stringify(prompt).includes("[sometimes]")) return call("v", "qa_verdict", { verdict: "pass", reason: "Fine." });
+        return call("v", "qa_verdict", verdicts[n++] ? { verdict: "pass", reason: "Cleared." } : { verdict: "fail", reason: "The todos came back." });
+      },
+    });
+    let votes = 0;
+    const split = new MockLanguageModelV3({
+      doGenerate: async (options) =>
+        isTriage(options)
+          ? text(JSON.stringify(votes++ === 0 ? { walkthrough: "w", reason: "Wrong check.", impossibleExpected: "The page says No todos" } : { walkthrough: "w", reason: "A real defect.", impossibleExpected: "" }))
+          : text(JSON.stringify({ verdict: "pass", reason: "Fine." })),
+    });
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model, judge: split, url, browser: browser! });
+    expect(n).toBe(3);
+    expect(votes).toBe(2);
+    expect(r.exitCode).toBe(1);
+    expect(r.report.scenarios[1]).toMatchObject({ outcome: "failed", reason: "The todos came back.", reruns: [{ outcome: "passed" }, { outcome: "failed" }], triage: { cause: "app", reason: "A real defect." } });
+  });
+
+  it("a confirmed failure with an impossible check: lowered only when the scenario passes without that check", async () => {
+    const { dir, base } = repo();
+    // The [two] scenario fails while its goal names the bad check, and passes without it.
+    const twoChecks = { ...PLAN, scenarios: [PLAN.scenarios[0], { title: "Clear survives a reload", goal: "[two] Click Clear, reload, look at the list.", checks: ["The list stays empty after a reload", "The page says No todos"] }] };
+    const model = (failWithout: boolean) =>
+      new MockLanguageModelV3({
+        doGenerate: async (options) => {
+          if (!options.tools?.length) return text(JSON.stringify(twoChecks));
+          const prompt = options.prompt as { role: string }[];
+          if (!prompt.some((m) => m.role === "tool")) return call("r", "browse_read", {});
+          const all = JSON.stringify(prompt);
+          const fails = all.includes("[two]") && (all.includes("The list stays empty after a reload") || failWithout);
+          return call("v", "qa_verdict", fails ? { verdict: "fail", reason: "After a reload the cleared todos are back." } : { verdict: "pass", reason: "The list says No todos." });
+        },
+      });
+    const r = await runExplore({ changedSince: base, cwd: dir, env: {}, model: model(false), judge: judgeModel("scenario"), url, browser: browser! });
+    expect(r.exitCode).toBe(0);
+    const bug = r.report.scenarios[1]!;
+    expect(bug).toMatchObject({
+      outcome: "inconclusive",
+      verdict: "fail",
+      reruns: [{ outcome: "failed" }],
+      triage: { cause: "scenario", expected: ["The list stays empty after a reload"] },
+      recheck: { checks: ["The page says No todos"], outcome: "passed", files: { trace: "02-clear-survives-a-reload/recheck/trace.json" } },
+    });
+    expect(bug.reason).toBe("Not a defect (the scenario's expected result is wrong; it passed without it): The scenario expects a cleared todo to stay. First run: After a reload the cleared todos are back.");
+    const md = readFileSync(r.reportPath!, "utf8");
+    expect(md).toContain('Impossible expected results: "The list stays empty after a reload"');
+    expect(md).toContain("Run without the impossible expected results: passed");
+
+    // The app also breaks another check: the run without the impossible check fails too, and the finding stays.
+    const still = await runExplore({ changedSince: base, cwd: dir, env: {}, model: model(true), judge: judgeModel("scenario"), url, browser: browser! });
+    expect(still.exitCode).toBe(1);
+    expect(still.report.scenarios[1]).toMatchObject({ outcome: "failed", reason: "After a reload the cleared todos are back.", recheck: { outcome: "failed" } });
+
+    // No judge: the acting model triages. Its answer here does not fit the schema: the finding stays, no recheck.
+    const noJudge = await runExplore({ changedSince: base, cwd: dir, env: {}, model: scriptedModel(), url, browser: browser! });
+    expect(noJudge.exitCode).toBe(1);
+    expect(noJudge.report.scenarios[1]).toMatchObject({ outcome: "failed", triage: { error: expect.stringMatching(/^triage: /) } });
+    expect(noJudge.report.scenarios[1]!.recheck).toBeUndefined();
   });
 
   it("no scenario passed or failed (all inconclusive): exit 2, nothing was proven", async () => {

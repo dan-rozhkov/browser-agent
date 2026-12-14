@@ -40,8 +40,9 @@ Rules:
 - Test the behavior the change adds or alters, not the rest of the app.
 - Be adversarial. Each scenario tries to break the change: edge inputs (empty, whitespace only, very long, unicode and emoji, special characters, duplicates), empty states, many items, undo and cancel paths, reload the page and check that the state persists (or correctly does not), keyboard-only use (Tab, Enter, Escape), and what the user sees on errors.
 - Each scenario runs alone in a fresh browser (no cookies, no storage) that starts on the app's start page. Write the goal so that it needs nothing from another scenario.
-- A goal is concrete: name the controls by their visible text or label and the exact values to type.
+- A goal is concrete: name the controls by their visible text or label and the exact values to type. For keyboard use, name the control that must get focus and the key to press on it, not a number of Tab presses.
 - Checks are observable facts on the page after the steps (text shown, an item count, a control's state, the URL). No checks about code, logs or internals.
+- Each check must follow from the goal's own steps and the change. Before you answer, walk the steps of each goal in order and recount: which items exist, which are done, what each step removes or adds. A check that contradicts the steps makes a false bug report.
 - Prefer fewer, stronger scenarios over many weak ones. Never write two scenarios that test the same thing.`;
 
 export function buildPlannerPrompt(input: { diff: string; max: number; context?: string; files?: string[] }): string {

@@ -96,6 +96,7 @@ import {
   READ_TARGET_VALUE_JS,
   TYPING_FOCUS_JS,
   SLIDER_READ_JS,
+  FOCUSED_ELEMENT_JS,
   SLIDER_SCROLL_JS,
   BOT_CHECK_JS,
   IFRAME_RECTS_JS,
@@ -149,6 +150,7 @@ const SCRIPT_TEMPLATES = {
   READ_TARGET_VALUE_JS,
   TYPING_FOCUS_JS,
   SLIDER_READ_JS,
+  FOCUSED_ELEMENT_JS,
   SLIDER_SCROLL_JS,
   BOT_CHECK_JS,
   IFRAME_RECTS_JS,
@@ -4038,6 +4040,10 @@ export class BrowserController {
       ...this.diffSignatures(before, after, { previousUrl, currentUrl }),
     };
     if (openedTab) result.openedTab = openedTab;
+    // Where the key left the focus: a Tab moves it without changing the page, so without this the
+    // agent presses Enter or Space on an element it never saw. Absent when the read fails.
+    const focused = await this.focusedElement(page);
+    if (focused !== undefined) result.focused = focused;
     if (selectKey) {
       result.via = "dom";
       result.hint = NATIVE_SELECT_KEY_HINT;
@@ -4047,6 +4053,17 @@ export class BrowserController {
       }
     }
     return result;
+  }
+
+  /** The element that has keyboard focus (FOCUSED_ELEMENT_JS): `{ tag, role?, label? }`, null for none, undefined when the read fails. */
+  private async focusedElement(page: BrowserPageHandle): Promise<Record<string, unknown> | null | undefined> {
+    try {
+      const r = await this.executeScript(page, "FOCUSED_ELEMENT_JS", {});
+      if ("error" in r) return undefined;
+      return r.focused === null ? null : isRecord(r.focused) ? r.focused : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /** A key press on a focused dropdown `<select>`: a key that opens the native

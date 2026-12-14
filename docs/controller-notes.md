@@ -1885,3 +1885,11 @@ Coordinates (`x`, `y`, `button`, `clicks`) are native-only. `actUnlocked` refuse
 cloud browser never click at a point; only a native desktop app controller (in pen-editor-desktop) handles them. `executeBrowseTool` checks the pair
 (`x` with `y`, not with `index`/`target`/`element`, only on `click` and `type`) before the bridge. The trace redacts the `text` of a `type` at a point or
 into an unknown focus (no call named the field), and a click at a point has no Playwright locator, so its repro is a gap.
+
+**`focused` on a press result (2026-12).** A `press` result carries `focused: { tag, role?, label? }`, the
+element that has keyboard focus after the key (`FOCUSED_ELEMENT_JS`: the deep `activeElement` through shadow
+roots and same-origin frames, named with the snapshot's own label helper; never a field's value), or
+`focused: null` when only the body has focus. A Tab changes no page signature, so before this the agent saw
+`changed: false` and nothing else, counted Tabs blind and pressed Space on whatever had focus. An explore run
+reported "Clear completed does not work with the keyboard" after five Tabs landed on a row's Delete button.
+The QA prompt tells the agent to read `focused` before Enter or Space. The field is left out when the read fails.

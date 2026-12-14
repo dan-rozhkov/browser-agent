@@ -1,6 +1,7 @@
 // The report a reviewer reads: report.json (the record) and report.md (the summary).
 import type { BrowseTrace, BrowseTraceStep } from "../shared/trace.js";
 import type { QaJudgeResult, QaOutcome } from "../shared/qaTypes.js";
+import type { ExploreTriage } from "./triage.js";
 
 export const EXPLORE_REPORT_FORMAT = "sideform.browser-agent-explore";
 export const EXPLORE_REPORT_VERSION = 1;
@@ -32,6 +33,34 @@ export interface ExploreScenarioReport {
   durationMs: number;
   /** Paths relative to the report folder. */
   files: { dir: string; finalScreenshot?: string; trace?: string };
+  /**
+   * The re-runs of a scenario whose first run failed (`confirmFailures`), at most two. When both passed,
+   * `outcome` above is `inconclusive` (not reproduced); otherwise the finding stays `failed` (unless the
+   * triage puts it on the scenario). The fields above are the first run's.
+   */
+  reruns?: ExploreRerun[];
+  /**
+   * When both triage answers quote impossible checks: one more run without them (`checks` are the ones it kept).
+   * Only a pass of this run makes the outcome `inconclusive` ("Not a defect").
+   */
+  recheck?: ExploreRerun & { checks: string[] };
+  /**
+   * The triage of a failure that a re-run confirmed: `app` or `{ error }` keeps the finding; `scenario` (checks
+   * that the scenario's own steps make impossible, in `expected`) leads to `recheck`.
+   */
+  triage?: ExploreTriage;
+}
+
+/** One re-run of a failed scenario. */
+export interface ExploreRerun {
+  outcome: QaOutcome;
+  reason?: string;
+  error?: string;
+  steps: number;
+  repro: string[];
+  durationMs: number;
+  /** Paths relative to the report folder, under `<id>/rerun-<n>/`. */
+  files: { finalScreenshot?: string; trace?: string };
 }
 
 export interface ExploreReport {
@@ -193,6 +222,12 @@ export function renderMarkdown(report: ExploreReport): string {
     if (sc.failedRequests.length) lines.push("", "Failed requests:", ...sc.failedRequests.map((e) => `- \`${e.replace(/`/g, "'").slice(0, 300)}\``));
     const files = [sc.files.finalScreenshot ? `[final screenshot](${sc.files.finalScreenshot})` : undefined, sc.files.trace ? `[trace](${sc.files.trace})` : undefined].filter(Boolean);
     if (files.length) lines.push("", `Files: ${files.join(", ")}`);
+    (sc.reruns ?? []).forEach((rr, n) => {
+      const rrFiles = [rr.files.finalScreenshot ? `[final screenshot](${rr.files.finalScreenshot})` : undefined, rr.files.trace ? `[trace](${rr.files.trace})` : undefined].filter(Boolean);
+      lines.push("", `Re-run ${n + 1} to confirm the failure: ${rr.outcome}${rr.reason || rr.error ? `. ${rr.reason ?? rr.error}` : ""}${rrFiles.length ? ` (${rrFiles.join(", ")})` : ""}`);
+    });
+    if (sc.triage) lines.push("", `Triage: ${"error" in sc.triage ? `error: ${sc.triage.error}` : `${sc.triage.cause}: ${sc.triage.reason}${sc.triage.expected?.length ? ` Impossible expected results: ${sc.triage.expected.map((e) => `"${e}"`).join(", ")}` : ""}`}`);
+    if (sc.recheck) lines.push("", `Run without the impossible expected results: ${sc.recheck.outcome}${sc.recheck.reason || sc.recheck.error ? `. ${sc.recheck.reason ?? sc.recheck.error}` : ""}`);
   }
   lines.push(
     "",
