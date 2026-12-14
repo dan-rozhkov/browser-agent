@@ -426,6 +426,11 @@ async function runScenario(run: ScenarioRun): Promise<ExploreScenarioReport> {
     if (qa?.verdict) entry.verdict = qa.verdict;
     if (qa?.reason) entry.reason = qa.reason;
     if (qa?.judge) entry.judge = qa.judge;
+    // A pass the judge could not review is not proven: it counts as inconclusive, not as passed.
+    if (entry.outcome === "passed" && qa?.judge && "error" in qa.judge) {
+      entry.outcome = "inconclusive";
+      entry.reason = `Judge error: ${qa.judge.error}. Agent verdict: ${qa.reason ?? ""}`.trim();
+    }
     if (result.error) entry.error = result.error;
     entry.consoleErrors = qa?.consoleErrors ?? [];
     entry.failedRequests = qa?.failedRequests ?? [];

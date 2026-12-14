@@ -457,6 +457,12 @@ export function createAgentTester(opts: AgentTesterOptions): AgentTester {
         await store(key, undefined);
         throw from(new AgentAssertionError(safeMessage(`assert "${template}" ${outcome === "failed" ? "failed" : `ended with outcome ${outcome}`}: ${why}`, secrets), step), "live");
       }
+      // A pass the judge could not review (timeout, provider error, invalid answer) is not proven: the step fails
+      // and nothing is cached. runBrowseAgent leaves that choice to its caller.
+      if (qa.judge && "error" in qa.judge) {
+        await store(key, undefined);
+        throw from(new AgentStepError(safeMessage(`assert "${template}": the judge could not review the pass: ${qa.judge.error}`, secrets), step), "live");
+      }
       const c = assertCacheOf(trace, secrets);
       let entry: StepCacheEntry | undefined;
       if ("checks" in c && cache) {
