@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.5.3](https://github.com/dan-rozhkov/browser-agent/compare/v0.5.2...v0.5.3) (2026-12-16)
+
+
+### Features
+
+* **adapters:** route google/* decision models to OpenRouter ([7aab8ba](https://github.com/dan-rozhkov/browser-agent/commit/7aab8ba7f4b280022b287d1f08879efa8edaee58))
+* **adapters:** route google/* decision models to OpenRouter ([840c247](https://github.com/dan-rozhkov/browser-agent/commit/840c247b2a707e120120ce2c79782a466832ed6c))
+* **agent:** commit observer, checkCommit and a wider commit-label filter ([4eb20e8](https://github.com/dan-rozhkov/browser-agent/commit/4eb20e8acc9bcfdb934a57c6cc908a96cec81362))
+* **agent:** commit observer, checkCommit and a wider commit-label filter ([5050ea6](https://github.com/dan-rozhkov/browser-agent/commit/5050ea662aefc0fa4bb3de850895496363a80a9a))
+
 ## [0.5.2](https://github.com/dan-rozhkov/browser-agent/compare/v0.5.1...v0.5.2) (2026-12-16)
 
 
