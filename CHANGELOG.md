@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.2](https://github.com/dan-rozhkov/browser-agent/compare/v0.5.1...v0.5.2) (2026-12-16)
+
+
+### Features
+
+* **controller:** required and inert in the page snapshot ([51d0ef7](https://github.com/dan-rozhkov/browser-agent/commit/51d0ef7b437fe1b70b6ce2e77a62d86f366248b0))
+* **mcp:** record the current page in place with page.screencast ([6b74c66](https://github.com/dan-rozhkov/browser-agent/commit/6b74c6608c4e26d50976f2d2d2f8e5c99f1abbd9))
+
 ## [0.5.1](https://github.com/dan-rozhkov/browser-agent/compare/v0.5.0...v0.5.1) (2026-12-14)
 
 
