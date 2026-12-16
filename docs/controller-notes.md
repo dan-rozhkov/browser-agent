@@ -304,7 +304,7 @@ geometry). The script embedding `POPUP_OPTION_JS` includes
 or day is skipped, but a NATIVELY disabled input/select/textarea/button (own attribute
 or a disabled fieldset) stays listed with `disabled: true` (omitted when enabled):
 the agent must see that a step is locked behind an earlier choice, and `perform`
-on it returns `the control is disabled` without clicking. A transparent or
+on it returns `the control is disabled` without clicking. An `inert` element, or one under an `inert` ancestor (composed tree: slots and shadow hosts count), is not listed at all, like `aria-hidden`; a `showModal()` dialog escapes the inertness of its ancestors (`penIsInert`). A control that turns inert after the snapshot is refused with `the control is inert` through the same short wait as a disabled one, and a text lookup prefers a live exact match over an inert one, but an inert exact match over a live partial one (an inert "Save" must not become a click on "Save as template"). Inert controls under a wall still count for the overlay (`modal`) detection. A required control carries `required: true` (omitted otherwise): native `:required`, a radio whose name group has a required radio, own `aria-required="true"`, or a `role=radio` inside an `aria-required` radiogroup. A transparent or
 clip-hidden radio/checkbox is listed through its first visible `<label>` (one
 shared `penToggleProxy`, also used for click point, marks and relocation), and ARIA state (`aria-checked`, or `aria-selected` for
 option/gridcell/tab/treeitem) is reported as `checked`. Found live on Google

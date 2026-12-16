@@ -37,6 +37,7 @@ export function formatSnapshotForTrace(snapshot: unknown): string {
       if (!secret && typeof el.value === "string" && el.value !== "") line += ` value="${oneLine(el.value, 120)}"`;
       else if (!secret && el.hasValue === true) line += " filled";
       if (el.disabled === true) line += " disabled";
+      if (el.required === true) line += " required";
       if (typeof el.checked === "boolean") line += el.checked ? " checked" : " unchecked";
       if (typeof el.expanded === "boolean") line += el.expanded ? " expanded" : " collapsed";
       if (typeof el.frame === "string" && el.frame !== "") line += ` in frame ${oneLine(el.frame, 60)}`;

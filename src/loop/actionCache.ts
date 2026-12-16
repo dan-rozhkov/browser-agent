@@ -233,7 +233,8 @@ function hashParts(parts: string[]): string {
  * Per-element fingerprint fragment for the step-cache key: every field Jev's
  * own digest (`elementDigestLine` in pen-editor-backend's `browseStep.ts`)
  * can see or act on for this element — `tag|role|label|ops|isPassword|
- * checked|hasValue|value|scrollable|frame|options|disabled` — so a page whose
+ * checked|hasValue|value|scrollable|frame|options|disabled`, plus `|required`
+ * when the element is required — so a page whose
  * element gained/lost ANY signal Jev would itself notice mints a different
  * key rather than silently matching a since-mutated page. Deliberately
  * excludes the element's own `index` — two pages with an identical set of
@@ -262,6 +263,7 @@ function elementFingerprintRow(el: unknown): string {
     frame?: unknown;
     options?: unknown;
     disabled?: unknown;
+    required?: unknown;
   };
   const tag = typeof e.tag === "string" ? e.tag : "";
   const role = typeof e.role === "string" ? e.role : "";
@@ -277,7 +279,9 @@ function elementFingerprintRow(el: unknown): string {
     ? e.options.filter((o): o is string => typeof o === "string").join(",")
     : "";
   const disabled = e.disabled === true ? "1" : "0";
-  return [tag, role, label, ops, isPassword, checked, hasValue, value, scrollable, frame, options, disabled].join("|");
+  // Added only when true, so the keys of pages without required fields stay valid.
+  const required = e.required === true ? "|required" : "";
+  return [tag, role, label, ops, isPassword, checked, hasValue, value, scrollable, frame, options, disabled].join("|") + required;
 }
 
 /** Sorted (order-independent) fingerprint of EVERY element in the snapshot

@@ -146,3 +146,18 @@ describe("truncateToChars", () => {
     expect(cut).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
   });
 });
+
+describe("filterElementsForBackend: required", () => {
+  it("passes `required: true` through and drops any other value", () => {
+    const out = filterElementsForBackend([
+      { index: 0, tag: "i", label: "", ops: ["TYPE_TEXT"], required: true },
+      { index: 1, tag: "i", label: "", ops: ["TYPE_TEXT"], required: false },
+      { index: 2, tag: "i", label: "", ops: ["TYPE_TEXT"], required: "yes" },
+    ]);
+    expect(out).toEqual([
+      { index: 0, tag: "i", label: "", ops: ["TYPE_TEXT"], required: true },
+      { index: 1, tag: "i", label: "", ops: ["TYPE_TEXT"] },
+      { index: 2, tag: "i", label: "", ops: ["TYPE_TEXT"] },
+    ]);
+  });
+});

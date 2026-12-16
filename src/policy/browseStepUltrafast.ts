@@ -461,6 +461,7 @@ function stateElement(el: BrowseStepElement, history: BrowseStepInput["history"]
   if (el.expanded !== undefined) out.expanded = el.expanded;
   if (el.isPassword) out.password = true;
   if (el.disabled) out.disabled = true;
+  if (el.required) out.required = true;
   if (isBusy(el, history)) out.busy = true;
   if (el.frame) out.frame = truncateLabel(el.frame, 40);
   return out;
@@ -474,6 +475,8 @@ function targetCriterion(el: BrowseStepElement, option?: string): Record<string,
   if (el.checked !== undefined) out.checked = el.checked;
   else out.current_value = currentValue(el);
   if (el.expanded !== undefined) out.expanded = el.expanded;
+  // Only fields and choices carry the flag, so it is natural here.
+  if (el.required) out.required = true;
   return out;
 }
 

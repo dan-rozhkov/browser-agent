@@ -210,6 +210,36 @@ export const BOX_VISIBLE_JS = `
 `;
 
 /**
+ * penIsInert(el): is el, or a composed ancestor (through slots and shadow
+ * hosts), under an \`inert\` attribute? Inert content ignores clicks, focus and
+ * typing, and the page says it is not there, like aria-hidden. An open modal
+ * <dialog> (:modal) escapes the inertness of its ancestors, because showModal()
+ * makes everything outside it inert and the dialog itself live. Shared by the
+ * snapshot, the acting scripts and the text lookup.
+ */
+const INERT_HELPER_JS = `
+  function penIsInert(el) {
+    var node = el;
+    var guard = 0;
+    while (node && guard++ < 500) {
+      if (node.nodeType === 1) {
+        if (node.hasAttribute && node.hasAttribute("inert")) return true;
+        var modal = false;
+        // happy-dom and old engines may not know :modal.
+        try { modal = !!(node.matches && node.matches(":modal")); } catch (err) { modal = false; }
+        if (modal) return false;
+        if (node.assignedSlot) {
+          node = node.assignedSlot;
+          continue;
+        }
+      }
+      node = node.parentNode || node.host || null;
+    }
+    return false;
+  }
+`;
+
+/**
  * Wave 2 reliability, item 3: prefers a VISIBLE match over a hidden one — a
  * bench run found a bare word ("Details", say) matching a `display:none`
  * menu item that happened to share the wanted text with the real, visible
@@ -243,6 +273,7 @@ const FIND_BY_TEXT_JS = `
   ${DEEP_QUERY_HELPER_JS}
   ${TEXT_CLEAN_JS}
   ${BOX_VISIBLE_JS}
+  ${INERT_HELPER_JS}
   // A form control an aria-labelledby source can stand for (never a dialog
   // or region titled by a heading).
   function penLabelableControl(n) {
@@ -342,7 +373,12 @@ const FIND_BY_TEXT_JS = `
     // margin clause (item 3: a text search should still find something
     // below the fold, just not something the page itself hides).
     function isVisibleForText(el) {
-      return penBoxVisible(el);
+      return penBoxVisible(el) && !penIsInert(el);
+    }
+    // Shown but inert. Returned as an ordinary match, so the acting script
+    // waits for it and then refuses with "the control is inert".
+    function isInertForText(el) {
+      return penBoxVisible(el) && penIsInert(el);
     }
 
     // Code review finding 5: never match a <style>/<script>/<noscript>/
@@ -355,7 +391,7 @@ const FIND_BY_TEXT_JS = `
     // click.
     var NON_TEXT_TAGS = { STYLE: true, SCRIPT: true, NOSCRIPT: true, TEMPLATE: true };
 
-    function search(selector, matchFn, requireVisible) {
+    function search(selector, matchFn, accept) {
       // Wave 3 reliability, item 1: pierces open shadow roots.
       var all = deepQueryAll(document, selector);
       var matches = [];
@@ -363,7 +399,7 @@ const FIND_BY_TEXT_JS = `
         if (NON_TEXT_TAGS[all[i].tagName]) continue;
         var text = textOf(all[i]);
         if (!text || !matchFn(text)) continue;
-        if (requireVisible && !isVisibleForText(all[i])) continue;
+        if (accept && !accept(all[i])) continue;
         matches.push(all[i]);
       }
       return innermost(matches);
@@ -376,18 +412,24 @@ const FIND_BY_TEXT_JS = `
       return text.indexOf(wanted) !== -1;
     }
 
+    // An exact inert control comes before a live PARTIAL match: "Save" that is
+    // inert for a moment must not turn into a click on "Save as template".
     var visibleMatch =
-      search(clickableSelector, exact, true) ||
-      search(clickableSelector, partial, true) ||
-      search("body *", exact, true) ||
-      search("body *", partial, true);
+      search(clickableSelector, exact, isVisibleForText) ||
+      search(clickableSelector, exact, isInertForText) ||
+      search(clickableSelector, partial, isVisibleForText) ||
+      search("body *", exact, isVisibleForText) ||
+      search("body *", partial, isVisibleForText) ||
+      search(clickableSelector, partial, isInertForText) ||
+      search("body *", exact, isInertForText) ||
+      search("body *", partial, isInertForText);
     if (visibleMatch) return penLabelSwap(visibleMatch, false, wantEditable) || { el: visibleMatch, hidden: false };
 
     var hiddenMatch =
-      search(clickableSelector, exact, false) ||
-      search(clickableSelector, partial, false) ||
-      search("body *", exact, false) ||
-      search("body *", partial, false);
+      search(clickableSelector, exact, null) ||
+      search(clickableSelector, partial, null) ||
+      search("body *", exact, null) ||
+      search("body *", partial, null);
     if (hiddenMatch) return penLabelSwap(hiddenMatch, true, wantEditable) || { el: hiddenMatch, hidden: true };
     return null;
   }
@@ -2459,6 +2501,7 @@ export const FIND_IMAGES_JS = `(() => {
  * <fieldset> already disables its controls, which shows up as `el.disabled`.
  */
 const TARGET_BUSY_HELPER_JS = `
+  ${INERT_HELPER_JS}
   // A natively disabled form control (own attribute or a disabled fieldset
   // ancestor; :disabled matches both): it ignores clicks, keys and typing.
   // SNAPSHOT_JS LISTS such a control with \`disabled: true\` (a locked step
@@ -2474,7 +2517,11 @@ const TARGET_BUSY_HELPER_JS = `
   // A disabled native range keeps its own older "a disabled slider." message
   // on TYPE_TEXT (the slider path reports it); a CLICK on it is refused here.
   function penDisabledError(el, operation) {
-    if (!el || !el.matches || !penNativelyDisabled(el)) return null;
+    if (!el || !el.matches) return null;
+    // An inert control ignores clicks and typing like a disabled one; same
+    // short wait for it to become active (controller.ts revealTarget).
+    if (penIsInert(el)) return "the control is inert";
+    if (!penNativelyDisabled(el)) return null;
     var isRange = (el.tagName || "").toLowerCase() === "input" && (el.getAttribute("type") || "").toLowerCase() === "range";
     if (isRange && operation === "TYPE_TEXT") return null;
     return "the control is disabled";
@@ -3871,6 +3918,32 @@ export const SNAPSHOT_JS = `(() => {
   var candidates = penCandidates();
   var found = [];
   var penProxyLabels = new Set();
+  // Is the control required? Native :required (a radio counts when any radio
+  // of its group is required), own aria-required, or a role=radio inside a
+  // required radiogroup.
+  function penIsRequired(el, ariaRole) {
+    var rtag = (el.tagName || "").toLowerCase();
+    if (rtag === "input" || rtag === "select" || rtag === "textarea") {
+      // The property backs up :required in engines that do not match it.
+      var nativeReq = el.required === true;
+      try { nativeReq = nativeReq || el.matches(":required"); } catch (err) { /* keep the property */ }
+      if (nativeReq) return true;
+      if (rtag === "input" && (el.getAttribute("type") || "").toLowerCase() === "radio" && el.getAttribute("name")) {
+        var scope = el.form || el.getRootNode();
+        var mates = scope && scope.querySelectorAll ? scope.querySelectorAll("input[type=radio]") : [];
+        for (var mi = 0; mi < mates.length; mi++) {
+          if (mates[mi].getAttribute("name") === el.getAttribute("name") && (mates[mi].form || null) === (el.form || null) && mates[mi].required === true) return true;
+        }
+      }
+    }
+    if (el.getAttribute("aria-required") === "true") return true;
+    if (ariaRole === "radio") {
+      var grp = el.closest ? el.closest('[role="radiogroup"]') : null;
+      if (grp && grp.getAttribute("aria-required") === "true") return true;
+    }
+    return false;
+  }
+
   // Builds the element-table entry for one candidate, or null when it is not
   // listable. \`forced\` (far-away radio options chosen by the "unanswered
   // choice" block below) lifts only the viewport-distance margin; every other
@@ -3960,6 +4033,8 @@ export const SNAPSHOT_JS = `(() => {
       if (fieldPopup && fieldPopup.focusOwner && fieldPopup.owner === el) entry.expanded = true;
     }
     if (penNativelyDisabled(el)) entry.disabled = true;
+    // Only when true: a required field must not read as an optional one.
+    if (penIsRequired(el, ariaRole)) entry.required = true;
     // A custom (non-input) combobox shows its current choice as its text —
     // report it as the value, or "One way" reads as an unset control that
     // still needs setting.
@@ -4046,9 +4121,15 @@ export const SNAPSHOT_JS = `(() => {
     }
     return entry;
   }
+  var inertFound = [];
   for (var i = 0; i < candidates.length; i++) {
     var built = penBuildEntry(candidates[i], false);
-    if (built) found.push(built);
+    if (!built) continue;
+    // Inert content is never listed: the page makes it unclickable and
+    // unfocusable, like aria-hidden. It is kept aside only as evidence that
+    // an overlay covers the page (below).
+    if (penIsInert(candidates[i])) inertFound.push(built);
+    else found.push(built);
   }
   // A label that is itself a candidate (onclick, role) would list the same
   // tile twice — but only drop it when its toggle really got an entry above
@@ -4221,6 +4302,12 @@ export const SNAPSHOT_JS = `(() => {
   for (var cf = 0; cf < found.length && capped.length < maxElements; cf++) {
     if (!penIsCovered(found[cf].el, found[cf].box)) capped.push(found[cf]);
   }
+  // A drawer often makes the page behind it inert. Those controls are not in
+  // \`found\`, but they still count as covered by the drawer's wall (an
+  // aria-modal already scopes the table). Same bound as the table itself.
+  for (var inf = 0; !modalScoped && inf < inertFound.length && inf < maxElements; inf++) {
+    penIsCovered(inertFound[inf].el, inertFound[inf].box);
+  }
   // Priority decides WHAT survives the cap; the table itself follows the
   // page, top to bottom and left to right, so "the first result" in the
   // table is the first result on the page.
@@ -4392,7 +4479,7 @@ export const SNAPSHOT_JS = `(() => {
           gmap.set(rname, grp);
         }
         if (radio.checked) grp.checked = true;
-        if (penNativelyDisabled(radio) || radio.getAttribute("aria-hidden") === "true") continue;
+        if (penNativelyDisabled(radio) || radio.getAttribute("aria-hidden") === "true" || penIsInert(radio)) continue;
         if (penBefore(radio, penAnchor.el)) {
           grp.opts.push(radio);
           grp.last = ri;
@@ -4478,6 +4565,7 @@ export const SNAPSHOT_JS = `(() => {
     if (item.inputType) out.inputType = item.inputType;
     if (item.expanded !== undefined) out.expanded = item.expanded;
     if (item.disabled === true) out.disabled = true;
+    if (item.required === true) out.required = true;
     elements.push(out);
   }
 
@@ -4524,6 +4612,7 @@ export const SNAPSHOT_JS = `(() => {
     var candidate = scrollContainerCandidates[sci];
     if (!isScrollableContainer(candidate)) continue;
     if (!isVisible(candidate)) continue;
+    if (penIsInert(candidate)) continue;
     // Modal scope applies to scroll containers too (a page-behind list is as
     // unreachable as a page-behind button).
     // A portalled scroll container (a datepicker / listbox appended to
@@ -6956,6 +7045,7 @@ export const UPLOAD_JS = `(() => {
   var args = ${ARGS_MARKER};
 
   ${LOCATE_TARGET_JS}
+  ${INERT_HELPER_JS}
 
   var located = locateTarget(Object.assign({}, args, { skipReveal: true }));
   var el = located.el;
@@ -7019,6 +7109,9 @@ export const UPLOAD_JS = `(() => {
 
   var specs = Array.isArray(args.files) ? args.files : [];
   if (specs.length === 0) return { error: "No files given for upload.", noEffect: true };
+  // Also for a drop zone without an input: synthetic drop events would reach
+  // its listeners although a user could not drop anything there.
+  if (penIsInert(input || el)) return { error: "This target is inert: " + label, noEffect: true };
   if (input) {
     if (input.disabled) return { error: "This input is disabled: " + label, noEffect: true };
     if (specs.length > 1 && !input.multiple) return { error: "This input takes one file", noEffect: true };

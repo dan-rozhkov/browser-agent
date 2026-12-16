@@ -4140,3 +4140,15 @@ describe("disabled elements: op head, cascade validator and prompt", () => {
     expect(prompt()).toContain(DISABLED_CONTROL_RULE);
   });
 });
+
+describe("required elements (legacy policy)", () => {
+  it("flags a required control in the state digest and says nothing for an optional one", async () => {
+    const captures: SystemOneEvaluateParams<Record<string, SystemOneQuestion>>[] = [];
+    const client = sequentialClient([{ op: choice("CLICK", 0.9), target_click: choice("3", 0.9) }], { captures });
+    const req: BrowseStepElement = { index: 4, tag: "input", label: "Email", ops: ["TYPE_TEXT"], required: true };
+    await decideBrowseStep(client, makeOptions(), baseInput([clickable, req]));
+    const state = JSON.stringify(captures[0]!.state);
+    expect(state).toMatch(/Email[^"]*\(required\)/);
+    expect(state).not.toMatch(new RegExp(`${clickable.label}[^"]*required`));
+  });
+});

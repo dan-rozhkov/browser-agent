@@ -71,6 +71,13 @@ describe("actionCache: EXACT-INPUT step cache key", () => {
     expect(a).not.toBe(b);
   });
 
+  it("changes when a field becomes required", () => {
+    const url = "https://shop.example.com/cart";
+    const optional = buildStepCacheKey("search", url, "Cart", ELS, []);
+    expect(buildStepCacheKey("search", url, "Cart", [{ ...ELS[0]!, required: true }], [])).not.toBe(optional);
+    expect(buildStepCacheKey("search", url, "Cart", [{ ...ELS[0]!, required: false }], [])).toBe(optional);
+  });
+
   it("changes when an element becomes disabled", () => {
     const url = "https://shop.example.com/cart";
     const enabled = buildStepCacheKey("search", url, "Cart", ELS, []);

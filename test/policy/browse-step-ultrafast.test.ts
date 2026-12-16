@@ -1717,3 +1717,17 @@ describe("number matching by whole tokens, chips and model roles", () => {
     expect(JSON.stringify(captured.questions.click_target)).toContain('"role":"radio"');
   });
 });
+
+describe("required elements", () => {
+  const elements: BrowseStepElement[] = [
+    { index: 0, tag: "input", label: "Email", ops: ["TYPE_TEXT"], required: true },
+    { index: 1, tag: "input", label: "Nickname", ops: ["TYPE_TEXT"] },
+  ];
+
+  it("shows required: true in the state only for a required element", async () => {
+    const { captured } = await decide({ operation: choice("TYPE_TEXT", 0.9), type_target: choice("0", 0.9) }, { elements });
+    const state = captured.state as { elements: Array<Record<string, unknown>> };
+    expect(state.elements.find((e) => e.index === 0)).toMatchObject({ label: "Email", required: true });
+    expect(state.elements.find((e) => e.index === 1)).not.toHaveProperty("required");
+  });
+});

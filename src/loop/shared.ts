@@ -208,6 +208,7 @@ export function sanitizeElementForBackend(el: unknown): Record<string, unknown> 
     if (typeof e[key] !== "boolean") delete out[key];
   }
   if (e.disabled !== true) delete out.disabled;
+  if (e.required !== true) delete out.required;
   if (Array.isArray(e.options)) {
     out.options = e.options
       .filter((o): o is string => typeof o === "string")

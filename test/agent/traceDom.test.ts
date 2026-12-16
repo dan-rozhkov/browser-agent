@@ -403,6 +403,7 @@ describe("formatSnapshotForTrace", () => {
         { index: 3, tag: "input", label: "Nickname", hasValue: true },
         { index: 4, tag: "input", label: "Pw2", value: "zzz", inputType: "password" },
         { index: 5, tag: "input", label: "Agree", checked: true, disabled: true },
+        { index: 6, tag: "input", label: "Name", required: true },
       ],
     });
     expect(text.split("\n")).toEqual([
@@ -412,6 +413,7 @@ describe("formatSnapshotForTrace", () => {
       '[3] input "Nickname" filled',
       '[4] input "Pw2"',
       '[5] input "Agree" disabled checked',
+      '[6] input "Name" required',
     ]);
     expect(text).not.toContain("hunter2");
     expect(text).not.toContain("zzz");

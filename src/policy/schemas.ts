@@ -40,6 +40,8 @@ export const elementSchema = z
     // Natively disabled control (desktop snapshot): shown to the model but
     // never offered as a target.
     disabled: z.boolean().optional(),
+    // A required form control (native required / aria-required); omitted when not.
+    required: z.boolean().optional(),
     // Browse-speed contract (2026-09-24), scroll containers: a scroll
     // container entry (`{index, tag, label, ops: [], scrollable: true}`) has
     // no CLICK/TYPE_TEXT/SELECT of its own — it exists only so browse_act's

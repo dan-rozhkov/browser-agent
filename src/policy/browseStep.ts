@@ -419,6 +419,8 @@ export interface BrowseStepElement {
   index: number;
   /** Natively disabled control: shown in the state, never a target. */
   disabled?: boolean;
+  /** A required form control (native or aria-required): present only when true. */
+  required?: boolean;
   tag: string;
   role?: string;
   label: string;
@@ -676,6 +678,7 @@ function elementDigestLine(el: BrowseStepElement): string {
   const flags = [
     el.isPassword ? "password" : null,
     el.disabled ? "disabled" : null,
+    el.required ? "required" : null,
     el.hasValue ? "filled" : null,
     el.checked ? "checked" : null,
     el.scrollable ? "scrollable" : null,
