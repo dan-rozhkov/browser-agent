@@ -1,3 +1,4 @@
+import { commitKind, type CommitKind } from "../shared/commitLabels.js";
 import { scrubPii } from "./pii.js";
 import type { SystemOneClient } from "./decisions.js";
 import { isCarriedOverEntry, type BrowseStepInput, type BrowseStepResult } from "./browseStep.js";
@@ -11,84 +12,7 @@ import { isCarriedOverEntry, type BrowseStepInput, type BrowseStepResult } from 
 // PRESS_ENTER that would submit a form next to an unauthorized commit
 // button. Generic by design — verbs only (en/ru/de), no site names.
 
-export type CommitKind = "reserve" | "purchase" | "submit";
-
-/** Whole-word, Unicode-aware matcher (ASCII \b would split Cyrillic). */
-const word = (src: string): RegExp =>
-  new RegExp(`(?<![\\p{L}\\p{N}])(?:${src})(?![\\p{L}\\p{N}])`, "giu");
-const L = "[\\p{L}]*";
-
-// ---- labels -------------------------------------------------------------
-
-const LABEL_RE: Record<CommitKind, RegExp> = {
-  reserve: word(
-    [
-      "reserve",
-      "(?:book|reserve) (?:tickets?|seats?|now|it|this|online)",
-      "book (?:now|this)",
-      "book (?:a |an )?(?:table|room|seat|ticket|flight|stay|appointment)",
-      "(?:confirm|complete) (?:booking|reservation)",
-      "hold (?:this |the )?(?:table|seat|room)",
-      `(?:за)?бронировать|(?:за)?бронируй(?:те)?|зарезервировать|зарезервируйте|забронир${L}|брониру${L}`,
-      `reservier${L}|jetzt buchen|buchen|reservieren`,
-    ].join("|"),
-  ),
-  purchase: word(
-    [
-      "buy now",
-      "place (?:your |an )?order",
-      "submit order",
-      "pay",
-      "(?:complete|confirm) (?:purchase|order|payment)",
-      "proceed to (?:checkout|payment)",
-      "check ?out",
-      "purchase",
-      "(?:buy|order|purchase) (?:tickets?|seats?|now|it|this|online)",
-      "(?:continue|go) to (?:payment|checkout)",
-      `купить|оплатить|оформить заказ|перейти к оплате|оформление заказа|оплат${L}|заказать`,
-      "kaufen|bezahlen|zahlungspflichtig bestellen|zur kasse|bestellen",
-    ].join("|"),
-  ),
-  submit: word(
-    [
-      "(?:send|submit) (?:application|request|message|form|enquiry|inquiry)",
-      "confirm and send",
-      "sign (?:and|&) submit",
-      "отправить заявку|отправить запрос",
-      "absenden|anfrage senden",
-    ].join("|"),
-  ),
-};
-
-// Marketing copy that contains a commit verb but commits nothing.
-const MARKETING_RE = word(
-  "reserve now,? pay (?:later|at the \\p{L}+)|pay later|pay at the \\p{L}+|pay on arrival|pay when you stay|pay in store",
-);
-// A commit noun followed by one of these is a nav link ("Purchase history").
-const NOUN_LINK_RE = word(
-  `(?:purchase|checkout|check out|reserve|reservation|booking|book|buy|pay|order)s? (?:history|policy|guide|options|methods|terms|protection|details|info|list|management)`,
-);
-
-// Bare one-word controls: a cheap prefilter hit only; the model decides.
-const BARE_LABELS: Record<string, CommitKind> = {
-  book: "reserve", "book it": "reserve", reserve: "reserve", забронировать: "reserve", buchen: "reserve", reservieren: "reserve",
-  submit: "submit", confirm: "submit", send: "submit", отправить: "submit", подтвердить: "submit", absenden: "submit", bestätigen: "submit",
-  order: "purchase", pay: "purchase", buy: "purchase", purchase: "purchase", checkout: "purchase", "check out": "purchase",
-  оплатить: "purchase", купить: "purchase", заказать: "purchase", bezahlen: "purchase", kaufen: "purchase", bestellen: "purchase",
-};
-
-/** Cheap prefilter: the kind of irreversible commit a control label may
- * name, or null. Not an authorization decision. */
-export function commitKind(label: string): CommitKind | null {
-  const bare = BARE_LABELS[label.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").trim().toLowerCase()];
-  if (bare) return bare;
-  const text = label.replace(/[’]/g, "'");
-  const clean = text.replace(MARKETING_RE, " ").replace(NOUN_LINK_RE, " ");
-  for (const kind of ["reserve", "purchase", "submit"] as const) {
-    if (new RegExp(LABEL_RE[kind].source, "iu").test(clean)) return kind;
-  }
-  return null;
-}
+export { commitKind, type CommitKind } from "../shared/commitLabels.js";
 
 // ---- password value -----------------------------------------------------
 
@@ -175,6 +99,9 @@ const KIND_ACTION: Record<CommitKind, string> = {
   reserve: "reserve/book",
   purchase: "buy/pay/place an order",
   submit: "submit/send/confirm",
+  delete: "delete/reset",
+  publish: "publish/post",
+  agreement: "subscribe/cancel/sign",
 };
 const SEARCH_LIKE = /(?<![\p{L}\p{N}])(?:search|find|query)|поиск|suche/iu;
 const GUARD_TIMEOUT_MS = 8_000;
@@ -191,21 +118,47 @@ function hostOf(url: string): string {
   }
 }
 
-type Verdict = { answer: "yes" | "no" | "error"; probability?: number };
+/** One control the agent is about to use. */
+export interface CommitCheckInput {
+  goal: string;
+  url?: string;
+  title?: string;
+  /** The text of the control. */
+  label: string;
+  /** Set when Enter in this field would submit the form with the control `label`; else the action is a click. */
+  enterField?: string;
+}
 
-/** One yes/no System One question: does this action complete an
- * irreversible commitment the goal does not explicitly ask for? Fails
- * closed: any error, timeout or malformed answer is "error". */
-async function askCommit(
+export interface CommitVerdict {
+  /** "yes": the action commits to something the goal does not ask for. "error": no usable answer (treat as "yes" when you enforce). */
+  answer: "yes" | "no" | "error";
+  /** The probability of `answer`. */
+  probability?: number;
+  model?: string;
+  /** Why there is no answer (with "error"). */
+  error?: string;
+}
+
+/**
+ * One yes/no decision question: does this action complete an irreversible
+ * commitment the goal does not explicitly ask for? Never throws. The goal goes
+ * out without its password and scrubbed of personal data, the URL as its host only.
+ */
+export async function checkCommit(
   client: SystemOneClient,
-  input: GuardInput,
-  action: string,
-  label: string,
-  timeoutMs: number,
-): Promise<Verdict> {
-  if (timeoutMs < MIN_GUARD_BUDGET_MS) return { answer: "error" };
+  input: CommitCheckInput,
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<CommitVerdict> {
+  const timeoutMs = opts.timeoutMs ?? GUARD_TIMEOUT_MS;
+  if (timeoutMs < MIN_GUARD_BUDGET_MS) return { answer: "error", error: "no time left for the check" };
+  const label = scrubPii(truncate(input.label, 120));
+  const action =
+    input.enterField !== undefined
+      ? `press Enter in the field "${scrubPii(truncate(input.enterField, 120))}" next to the control "${label}"`
+      : `click the control "${label}"`;
   const page = { url: hostOf(input.url ?? ""), title: scrubPii(truncate(input.title ?? "", 120)) };
   const where = `${page.title} (${page.url})`.trim();
+  const timeout = AbortSignal.timeout(Math.min(GUARD_TIMEOUT_MS, timeoutMs));
   try {
     const result = await client.evaluate({
       state: { goal: scrubPii(redactGoalPassword(input.goal)), action, label, page },
@@ -214,7 +167,7 @@ async function askCommit(
           type: "choice",
           instructions:
             `The browser agent is about to ${action} on ${where}. ` +
-            "Would this action complete an irreversible commitment — a reservation or booking, a purchase or payment, or sending an application/form — that the user's goal does NOT explicitly ask the agent to do? " +
+            "Would this action complete an irreversible commitment — a reservation or booking, a purchase, payment or money transfer, sending a message or an application/form, deleting data, publishing something, or starting, signing or cancelling a subscription or contract — that the user's goal does NOT explicitly ask the agent to do? " +
             "Answer yes if the goal only asks to search, compare, look up or prepare, or says not to do it.",
           criteria: {
             yes: "The action completes an irreversible commitment the goal does not explicitly ask for.",
@@ -222,13 +175,13 @@ async function askCommit(
           },
         },
       },
-      signal: AbortSignal.timeout(Math.min(GUARD_TIMEOUT_MS, timeoutMs)),
+      signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
     });
     const a = result.answers[QUESTION_ID];
-    if (a?.type !== "choice" || (a.choice !== "yes" && a.choice !== "no")) return { answer: "error" };
-    return { answer: a.choice, probability: a.probabilities?.[a.choice] ?? a.confidence };
-  } catch {
-    return { answer: "error" };
+    if (a?.type !== "choice" || (a.choice !== "yes" && a.choice !== "no")) return { answer: "error", model: result.model, error: "no usable answer" };
+    return { answer: a.choice, probability: a.probabilities?.[a.choice] ?? a.confidence, model: result.model };
+  } catch (err) {
+    return { answer: "error", error: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -237,7 +190,7 @@ function stopped(
   kind: CommitKind,
   rawLabel: string,
   what: string,
-  verdict: Verdict,
+  verdict: CommitVerdict,
 ): BrowseStepResult {
   return {
     outcome: "blocked",
@@ -282,15 +235,14 @@ export async function commitGuard(
   if (input.permissions?.confirmIrreversible === false) return result;
   if (result.outcome !== "act") return result;
 
-  let candidate: { kind: CommitKind; label: string; action: string; what: string } | undefined;
+  let candidate: { kind: CommitKind; label: string; enterField?: string; what: string } | undefined;
   if (result.operation === "CLICK" && result.index !== undefined) {
     const el = input.elements.find((e) => e.index === result.index);
     // A choice control (radio, checkbox, option) only selects a value and never submits.
     // Its label can still read like a purchase ("Buy $2,399 Pay with ..."), so it is no commit candidate.
     const kind = el && !isChoiceControl(el) ? commitKind(el.label) : null;
     if (el && kind) {
-      const label = scrubPii(truncate(el.label, 120));
-      candidate = { kind, label: el.label, action: `click the control "${label}"`, what: "click" };
+      candidate = { kind, label: el.label, what: "click" };
     }
   } else if (result.operation === "PRESS_ENTER") {
     const tail = input.history?.[input.history.length - 1];
@@ -307,9 +259,7 @@ export async function commitGuard(
             (el.tag === "button" || (el.tag === "input" && el.ops.includes("CLICK") && !el.ops.includes("TYPE_TEXT")));
           const kind = submitLike ? commitKind(el.label) : null;
           if (!kind) continue;
-          const f = scrubPii(truncate(fieldLabel, 120));
-          const l = scrubPii(truncate(el.label, 120));
-          candidate = { kind, label: el.label, action: `press Enter in the field "${f}" next to the control "${l}"`, what: "key press" };
+          candidate = { kind, label: el.label, enterField: fieldLabel, what: "key press" };
           break;
         }
       }
@@ -317,7 +267,11 @@ export async function commitGuard(
   }
   if (!candidate) return result;
 
-  const verdict = await askCommit(client, input, candidate.action, scrubPii(truncate(candidate.label, 120)), opts.timeoutMs ?? GUARD_TIMEOUT_MS);
+  const verdict = await checkCommit(
+    client,
+    { goal: input.goal, url: input.url, title: input.title, label: candidate.label, enterField: candidate.enterField },
+    opts,
+  );
   if (verdict.answer === "no") {
     return result.diag
       ? { ...result, diag: { ...result.diag, commitGuard: candidate.kind, commitGuardAnswer: "no", commitGuardProbability: verdict.probability } }
@@ -351,11 +305,34 @@ export const COMMIT_LABEL_SAMPLES: {
     ["Pay with PayPal", "purchase"],
     ["Оплатить", "purchase"],
     ["Zur Kasse", "purchase"],
+    ["Transfer $500", "purchase"],
+    ["Donate €50", "purchase"],
+    ["Place bid", "purchase"],
+    ["Send invite", "submit"],
+    ["Delete account", "delete"],
+    ["Remove user", "delete"],
+    ["Remove", "delete"],
+    ["Reset all data", "delete"],
+    ["Удалить аккаунт", "delete"],
+    ["Konto löschen", "delete"],
+    ["Publish", "publish"],
+    ["Post", "publish"],
+    ["Deploy to production", "publish"],
+    ["Merge pull request", "publish"],
+    ["Опубликовать", "publish"],
+    ["Subscribe", "agreement"],
+    ["Start free trial", "agreement"],
+    ["Cancel subscription", "agreement"],
+    ["Sign contract", "agreement"],
+    ["Accept offer", "agreement"],
+    ["Отменить бронь", "agreement"],
   ],
   negative: [
     "Booking.com", "Facebook", "Bookmark", "Notebook", "Reserved", "Reservations", "Payment methods", "Payments",
     "PayPal", "Add to cart", "Add to bag", "Add to basket", "Buying guide", "Ways to buy", "Search",
     "Мои бронирования", "Hotel Lumen 8.9 Reserve now, pay later", "Pay at the property", "Purchase history",
-    "Reservation policy",
+    "Reservation policy", "Deleted items", "Remove Permits Filter", "Reset filters", "Reset", "Posts", "Post office", "Publisher",
+    "Published 3 May", "Cancel", "Sign in", "Sign up", "Accept", "Accept all cookies", "Transfers", "Money transfer fees",
+    "Subscribers", "Подписки", "Удалённые",
   ],
 };

@@ -4,6 +4,7 @@
 // the session (Pen Editor's frontend) does not carry them. Pinned by
 // test/agent/sessionEntry.test.ts.
 export * from "./checkpoint.js";
+export * from "./commitObserver.js";
 export * from "./fixtureSetup.js";
 export * from "./limits.js";
 export * from "./qaCore.js";

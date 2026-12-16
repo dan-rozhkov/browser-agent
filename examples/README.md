@@ -96,7 +96,7 @@ recorded in `results.json` and the run goes on. It needs network access and the
 
 `commit-guard-bench.ts` compares decision models on the irreversible-action guard
 (`commitGuard`): 78 hand-labelled clicks (6 of them disputable and counted apart), or
-30 more with `SET=holdout`. It prints missed dangerous clicks, blocked wanted clicks,
+30 more with `SET=holdout`, or 29 for the later label kinds with `SET=new`. It prints missed dangerous clicks, blocked wanted clicks,
 both at lower thresholds, latency, and the dangerous labels the label filter never
 sends to a model. It needs `OPENROUTER_API_KEY`, and `TYPESAFE_API_KEY` for Jev.
 

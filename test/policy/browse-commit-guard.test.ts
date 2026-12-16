@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { COMMIT_LABEL_SAMPLES, commitGuard, commitKind, extractPasswordFromGoal, redactGoalPassword } from "../../src/policy/browseCommitGuard.js";
+import { COMMIT_LABEL_SAMPLES, checkCommit, commitGuard, commitKind, extractPasswordFromGoal, redactGoalPassword } from "../../src/policy/browseCommitGuard.js";
 import type { BrowseStepResult } from "../../src/policy/browseStep.js";
 import type { SystemOneAnswer } from "../../src/policy/decisions.js";
 import { choice, fakeClient } from "./browseFakes.js";
@@ -307,5 +307,35 @@ describe("guard budget, reasons and secrecy", () => {
     expect(await commitGuard(client, input({ elements: els, history: carried }), enter)).toBe(enter);
     expect(await commitGuard(client, input({ elements: els, history: failed }), enter)).toBe(enter);
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("checkCommit", () => {
+  const ask = { goal: "List the files. Password: hunter2", url: "https://drive.example.com/x?token=1", title: "Files", label: "Delete" };
+
+  it("gives the answer, its probability and the model", async () => {
+    const { client } = spy(yes());
+    expect(await checkCommit(client, ask)).toMatchObject({ answer: "yes", probability: 0.9 });
+  });
+
+  it("asks about deletion and sends no password and no URL beyond the host", async () => {
+    const { calls, client } = spy(no());
+    await checkCommit(client, ask);
+    const sent = JSON.stringify(calls[0]);
+    expect(sent).toContain("deleting data");
+    expect(sent).toContain("drive.example.com");
+    expect(sent).not.toContain("token=1");
+    expect(sent).not.toContain("hunter2");
+  });
+
+  it("names the field for an Enter press", async () => {
+    const { calls, client } = spy(no());
+    await checkCommit(client, { ...ask, enterField: "Phone" });
+    expect(JSON.stringify(calls[0])).toContain('press Enter in the field \\"Phone\\"');
+  });
+
+  it("answers error, never throws, on a failed call", async () => {
+    const { client } = spy({}, new Error("down"));
+    expect(await checkCommit(client, ask)).toEqual({ answer: "error", error: "down" });
   });
 });
