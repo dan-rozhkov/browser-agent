@@ -12,7 +12,7 @@ TYPESAFE_API_KEY=... OPENROUTER_API_KEY=... \
 
 | Variable | Meaning |
 |---|---|
-| `TYPESAFE_API_KEY` | required, System One, unless `TYPESAFE_MODEL` is an `openai/...` id (then `OPENROUTER_API_KEY` is enough) |
+| `TYPESAFE_API_KEY` | required, System One, unless `TYPESAFE_MODEL` is an `openai/...` or `google/...` id (then `OPENROUTER_API_KEY` is enough) |
 | `OPENROUTER_API_KEY` | required, text models (and Luna decisions) |
 | `TYPESAFE_MODEL` | decision model, default `jev-latest` |
 | `STRUCTURED_MODEL`, `CASCADE_MODEL` | OpenRouter ids, default `google/gemini-3.5-flash-lite` |
@@ -93,3 +93,13 @@ check), and per scenario `<name>/ours/trace.json` with `<name>/ours/frames/*`
 recorded in `results.json` and the run goes on. It needs network access and the
 `unzip` CLI (it reads Playwright's zip with it); the order of the four modes rotates per repeat;
 `npm run lint` type-checks it. The site selectors can break when a site changes.
+
+`commit-guard-bench.ts` compares decision models on the irreversible-action guard
+(`commitGuard`): 78 hand-labelled clicks (6 of them disputable and counted apart), or
+30 more with `SET=holdout`. It prints missed dangerous clicks, blocked wanted clicks,
+both at lower thresholds, latency, and the dangerous labels the label filter never
+sends to a model. It needs `OPENROUTER_API_KEY`, and `TYPESAFE_API_KEY` for Jev.
+
+```bash
+MODELS=google/gemini-decision-2,jev-latest PASSES=2 npx tsx examples/commit-guard-bench.ts out.json
+```

@@ -2,13 +2,14 @@
 //   TYPESAFE_API_KEY=... OPENROUTER_API_KEY=... npm run example -- "open example.com and find the heading"
 //
 // Env:
-//   TYPESAFE_API_KEY    required unless TYPESAFE_MODEL is an `openai/...` id; System One (Jev) decisions
-//   TYPESAFE_MODEL      optional; default "jev-latest" (an `openai/...` id routes to OpenRouter)
+//   TYPESAFE_API_KEY    required unless TYPESAFE_MODEL is an `openai/...` or `google/...` id; System One (Jev) decisions
+//   TYPESAFE_MODEL      optional; default "jev-latest" (an `openai/...` or `google/...` id routes to OpenRouter)
 //   OPENROUTER_API_KEY  required; the two small text models (and Luna decisions)
 //   STRUCTURED_MODEL    optional; OpenRouter model id for TYPE_TEXT / SELECT text
 //   CASCADE_MODEL       optional; OpenRouter model id for the cascade, plan and field text
 //   CDP_URL             optional; attach to a running browser instead of launching one
 //   HEADLESS=0          show the launched browser window
+import { isOpenRouterDecisions } from "../src/policy/index.js";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { chromium } from "playwright-core";
 import { connectOverCdp, PlaywrightTarget } from "../src/adapters/playwright.js";
@@ -65,8 +66,8 @@ async function main(): Promise<void> {
   const openRouterKey = requireEnv("OPENROUTER_API_KEY");
   const decisionModel = process.env.TYPESAFE_MODEL;
   const decisions = createSystemOneClient({
-    // An `openai/...` decision model goes to OpenRouter, so no System One key is needed.
-    apiKey: decisionModel?.startsWith("openai/") ? (process.env.TYPESAFE_API_KEY ?? "") : requireEnv("TYPESAFE_API_KEY"),
+    // An `openai/...` or `google/...` decision model goes to OpenRouter, so no System One key is needed.
+    apiKey: isOpenRouterDecisions(decisionModel) ? (process.env.TYPESAFE_API_KEY ?? "") : requireEnv("TYPESAFE_API_KEY"),
     ...(decisionModel ? { model: decisionModel } : {}),
     openRouterApiKey: openRouterKey,
   });
