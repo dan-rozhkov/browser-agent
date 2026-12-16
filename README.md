@@ -1240,8 +1240,8 @@ Tools:
 | `browse_assert` | `checks` (1 to 10 `QaCheck`s) | The deterministic checks of `qa_assert` (QA mode): `{ passed, results }`, one result per check. `no_console_errors` / `no_failed_requests` count everything since the browser started. |
 | `browse_open_test` | `file`, `line?` or `name?`, `project?`, `cache?`, `timeoutMs?` | Runs ONE Vitest test of the project on this browser and stops where it failed. See "Open a failing test" below. |
 | `save_screenshot` | `path` (`.png`), `fullPage?` | Writes a PNG of the current page; `path` is relative to the server's working directory and must stay inside it (no `..`, no absolute path elsewhere, no symlinked folder out, and `path` itself must not be a symlink). Returns the path. |
-| `start_recording` | `path` (`.webm`) | Moves the browser to a new context with `recordVideo` (same cookies, storage and URL; in-page state such as an open dialog is lost). Same path rules; `stop_recording` checks again that `path` is not a symlink. |
-| `stop_recording` | none | Closes the recording context, writes the video, and moves back to a context without video on the same URL. Only the first tab of the recording is in the video. |
+| `start_recording` | `path` (`.webm`) | Records the current tab in place with `page.screencast` (Playwright 1.59+; in-page state, tab ids and snapshots are kept). Same path rules; `stop_recording` checks again that `path` is not a symlink. |
+| `stop_recording` | none | Stops the screencast and writes the video. Only the tab that was current at the start is in the video; if that tab was closed, the video ends there. If the file cannot be written to `path`, the error names the temp file that keeps the video. |
 
 The seven browse tools run through `executeBrowseTool` over
 `controllerBridge(new BrowserController(new PlaywrightTarget(context), { cursor: false }))`,

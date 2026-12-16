@@ -288,7 +288,7 @@ const TOOLS: McpTool[] = [
   {
     name: "start_recording",
     description:
-      "Start a video of the browser tab, saved as a .webm file when you call stop_recording. `path` is relative to the server's working directory (for example evidence/checkout.webm) and must stay inside it. The browser moves to a new session with the same cookies and storage and reopens the current URL, so in-page state that is not in the URL or storage (an open dialog, typed text) is lost. Only the first tab is recorded.",
+      "Start a video of the browser tab, saved as a .webm file when you call stop_recording. `path` is relative to the server's working directory (for example evidence/checkout.webm) and must stay inside it. The current page is recorded in place, so in-page state (open dialogs, typed text, session storage) is kept. Only the tab that is current when you call this is in the video; a tab you open later is not. Needs playwright-core 1.59 or newer.",
     schema: z.object({
       path: z.string().min(1).describe("Where to write the video, relative to the working directory, ending with .webm."),
     }),
@@ -306,7 +306,7 @@ const TOOLS: McpTool[] = [
   },
   {
     name: "stop_recording",
-    description: "Stop the video that start_recording began and write the .webm file. The browser moves back to a session without video, on the same URL, cookies and storage. Returns the saved path.",
+    description: "Stop the video that start_recording began and write the .webm file. The page stays as it is. If the recorded tab was closed, the video ends there. Returns the saved path.",
     schema: z.object({}),
     async run(_args, ctx) {
       if (!ctx.session.isRecording) return failure("stop_recording: no recording is running.");

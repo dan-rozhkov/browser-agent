@@ -1,7 +1,7 @@
 // One browser session per MCP server process: a headless Chromium launched on the first
-// browser tool call, one context, one controller. A recording swaps the context for one
-// with `recordVideo` (cookies, storage and the URL carry over) and back again.
-import { lstat, mkdtemp, rm } from "node:fs/promises";
+// browser tool call, one context, one controller. A recording uses `page.screencast` (Playwright
+// 1.59+) on the current page, so the page, its state and the controller stay as they are.
+import { copyFile, lstat, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +24,10 @@ const VIEWPORT = { width: 1280, height: 720 };
 interface Live {
   browser: Browser;
   context: BrowserContext;
+  /** Where Playwright writes its own files. A video is finished here even when its tab closes. */
+  artifactsDir: string;
+  /** Removes `artifactsDir` when the session made it. */
+  removeArtifacts: () => Promise<void>;
   /** The CDP endpoint, when the browser was launched with one (`browse_open_test` needs it). */
   cdpUrl?: string;
   /** The controller over `context`; made on first use (a page handed to a test is not wrapped until the test is done). */
@@ -40,15 +44,55 @@ export interface OpenTestPage {
 }
 
 interface Recording {
+  /** Where the user asked for the video. */
   path: string;
+  /** Private temp directory; the screencast writes `file` in it, never to `path`. */
   dir: string;
+  file: string;
   page: Page;
+  /** Playwright's files from before the recording, to tell the new video from them. */
+  artifactsBefore: Set<string>;
 }
 
-/** `video.saveAs(path)`, refused when `path` has become a symlink since `start_recording` checked it. */
-async function saveVideo(video: { saveAs(path: string): Promise<void> }, path: string): Promise<void> {
+/** Copies the finished video to `path`, refused when `path` has become a symlink since `start_recording` checked it. */
+async function saveVideo(file: string, path: string): Promise<void> {
   if ((await lstat(path).catch(() => null))?.isSymbolicLink()) throw new Error("The recording path is now a symlink; the video was not written.");
-  await video.saveAs(path);
+  await copyFile(file, path);
+}
+
+/** Ends a screencast; gives up after `ms` so a stuck browser cannot hold `close()` forever. */
+async function stopScreencast(page: Page, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("The screencast did not stop in time.")), ms);
+  });
+  try {
+    await Promise.race([page.screencast.stop(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function webmFiles(dir: string): Promise<string[]> {
+  return (await readdir(dir).catch(() => [])).filter((f) => f.endsWith(".webm"));
+}
+
+/**
+ * The video of a recording whose tab was closed. `screencast.stop()` fails then, but Playwright still
+ * finishes its own file. It gives no event for that, so this waits until the size stops changing.
+ */
+async function videoOfClosedTab(rec: Recording, artifactsDir: string): Promise<string | undefined> {
+  const name = (await webmFiles(artifactsDir)).find((f) => !rec.artifactsBefore.has(f));
+  if (!name) return undefined;
+  const file = join(artifactsDir, name);
+  let last = 0;
+  for (let i = 0; i < 20; i++) {
+    const size = (await stat(file).catch(() => null))?.size ?? 0;
+    if (size > 0 && size === last) return file;
+    last = size;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return undefined;
 }
 
 function isPlaywrightPage(value: unknown): value is Page {
@@ -66,11 +110,6 @@ function freePort(): Promise<number> {
       server.close(() => (port > 0 ? resolvePort(port) : reject(new Error("no free port"))));
     });
   });
-}
-
-/** A URL worth reopening after a context swap (not `about:blank`). */
-function reopenable(url: string | undefined): url is string {
-  return !!url && /^https?:|^file:|^data:/i.test(url);
 }
 
 export class BrowserSession {
@@ -124,13 +163,23 @@ export class BrowserSession {
     const headless = this.opts.headless !== false;
     this.opts.log?.(`launching Chromium (${headless ? "headless" : "headed"})`);
     const port = cdp ? await freePort() : undefined;
-    const launchOptions = { ...this.opts.launchOptions, headless };
+    const ownArtifacts = this.opts.launchOptions?.artifactsDir ? undefined : await mkdtemp(join(tmpdir(), "browser-agent-mcp-artifacts-"));
+    const artifactsDir = this.opts.launchOptions?.artifactsDir ?? ownArtifacts!;
+    const removeArtifacts = async () => {
+      if (ownArtifacts) await rm(ownArtifacts, { recursive: true, force: true }).catch(() => undefined);
+    };
+    const launchOptions = { ...this.opts.launchOptions, headless, artifactsDir };
     if (port !== undefined) launchOptions.args = [...(launchOptions.args ?? []), `--remote-debugging-port=${port}`];
-    const browser = await chromium.launch(launchOptions);
+    const browser = await chromium.launch(launchOptions).catch(async (e) => {
+      await removeArtifacts();
+      throw e;
+    });
+    // Playwright does not clean a directory it was given.
+    browser.once("disconnected", () => void removeArtifacts());
     try {
       const context = await browser.newContext({ viewport: VIEWPORT });
       await context.newPage();
-      this.live = { browser, context, ...(port !== undefined ? { cdpUrl: `http://127.0.0.1:${port}` } : {}) };
+      this.live = { browser, context, artifactsDir, removeArtifacts, ...(port !== undefined ? { cdpUrl: `http://127.0.0.1:${port}` } : {}) };
       return this.live;
     } catch (e) {
       await browser.close().catch(() => undefined);
@@ -185,61 +234,65 @@ export class BrowserSession {
       throw new Error("The browser's DevTools endpoint does not answer for this browser (its port may be taken). Try again.");
     }
     const old = live.context;
-    this.live = { browser: live.browser, context, cdpUrl: live.cdpUrl! };
+    this.live = { browser: live.browser, context, artifactsDir: live.artifactsDir, removeArtifacts: live.removeArtifacts, cdpUrl: live.cdpUrl! };
     await old.close().catch(() => undefined);
     return { cdpUrl: live.cdpUrl!, targetId: targetInfo.targetId, page, release: () => page.off("dialog", ignore) };
   }
 
-  /**
-   * Replaces the context with a new one (with `recordVideo` when `videoDir` is given). Cookies and
-   * local storage carry over, and the current page's URL is opened again. Returns the new page.
-   */
-  private async swapContext(videoDir: string | undefined): Promise<Page> {
-    const live = await this.ensure();
-    const url = (await this.currentPage()).url();
-    const storageState = await live.context.storageState();
-    const context = await live.browser.newContext({
-      viewport: VIEWPORT,
-      storageState,
-      ...(videoDir ? { recordVideo: { dir: videoDir, size: VIEWPORT } } : {}),
-    });
-    const page = await context.newPage();
-    const old = live.context;
-    this.live = { browser: live.browser, context, ...(live.cdpUrl ? { cdpUrl: live.cdpUrl } : {}), wrapped: this.wrap(context) };
-    if (reopenable(url)) await page.goto(url, { waitUntil: "load", timeout: 30_000 }).catch(() => undefined);
-    await old.close().catch(() => undefined);
-    return page;
-  }
-
-  /** Starts a video of the current tab into `path` (absolute, `.webm`). */
+  /** Starts a video of the current tab into `path` (absolute, `.webm`). The page is not touched. */
   async startRecording(path: string): Promise<{ url: string }> {
     if (this.recording) throw new Error(`A recording is already running (to ${this.recording.path}). Call stop_recording first.`);
+    const page = await this.currentPage();
+    // The peer range is ^1.55; only recording needs the newer API.
+    if (typeof page.screencast?.start !== "function") {
+      throw new Error("Recording needs playwright-core 1.59 or newer (page.screencast). Upgrade playwright-core next to @sideform/browser-agent.");
+    }
     const dir = await mkdtemp(join(tmpdir(), "browser-agent-mcp-video-"));
+    const file = join(dir, "recording.webm");
+    const artifactsBefore = new Set(this.live ? await webmFiles(this.live.artifactsDir) : []);
     try {
-      const page = await this.swapContext(dir);
-      this.recording = { path, dir, page };
-      return { url: page.url() };
+      await page.screencast.start({ path: file, size: VIEWPORT });
     } catch (e) {
+      // It may have started before it failed.
+      await page.screencast.stop().catch(() => undefined);
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
       throw e;
     }
+    this.recording = { path, dir, file, page, artifactsBefore };
+    return { url: page.url() };
   }
 
-  /** Ends the recording, writes the video to its path and goes back to a context without video. */
+  /** Ends the recording and writes the video to its path. The session is free to record again, also after an error. */
   async stopRecording(): Promise<{ path: string; url: string }> {
     const rec = this.recording;
     if (!rec) throw new Error("No recording is running. Call start_recording first.");
+    // Clear first: a failed stop must not leave the session stuck in recording state.
     this.recording = null;
-    const video = rec.page.video();
+    await this.finishRecording(rec, this.live?.artifactsDir, 10_000);
+    return { path: rec.path, url: (await this.currentPage()).url() };
+  }
+
+  /** Stops the screencast and copies the video to its path. A video that cannot be copied stays in the temp directory. */
+  private async finishRecording(rec: Recording, artifactsDir: string | undefined, stopMs: number): Promise<void> {
+    let file: string | undefined = rec.file;
     try {
-      // The swap closes the recording context, which finishes the video file.
-      const page = await this.swapContext(undefined);
-      if (!video) throw new Error("The browser made no video.");
-      await saveVideo(video, rec.path);
-      return { path: rec.path, url: page.url() };
-    } finally {
-      await rm(rec.dir, { recursive: true, force: true }).catch(() => undefined);
+      await stopScreencast(rec.page, stopMs);
+    } catch (e) {
+      file = rec.page.isClosed() && artifactsDir ? await videoOfClosedTab(rec, artifactsDir) : undefined;
+      if (!file) {
+        await rm(rec.dir, { recursive: true, force: true }).catch(() => undefined);
+        throw rec.page.isClosed() ? new Error("The recorded tab was closed and its video could not be recovered. Call start_recording again.") : e;
+      }
+      // Out of the artifacts directory, which goes away with the browser.
+      await copyFile(file, rec.file);
     }
+    try {
+      await saveVideo(rec.file, rec.path);
+    } catch (e) {
+      // For example the target folder was removed meanwhile: do not lose the only copy.
+      throw new Error(`${(e as Error).message} The video is kept at ${rec.file}`);
+    }
+    await rm(rec.dir, { recursive: true, force: true }).catch(() => undefined);
   }
 
   /** Closes the browser. A running recording is saved first (best effort). Safe to call twice. */
@@ -252,11 +305,11 @@ export class BrowserSession {
     const rec = this.recording;
     this.recording = null;
     if (rec) {
-      const video = rec.page.video();
-      await live.context.close().catch(() => undefined);
-      if (video) await saveVideo(video, rec.path).catch(() => undefined);
-      await rm(rec.dir, { recursive: true, force: true }).catch(() => undefined);
+      // Stop while the browser is still up, or the video file is never finished.
+      await this.finishRecording(rec, live.artifactsDir, 5000).catch((e: Error) => this.opts.log?.(`recording: ${e.message}`));
     }
     await live.browser.close().catch(() => undefined);
+    // Awaited here too: the process may exit right after close().
+    await live.removeArtifacts();
   }
 }

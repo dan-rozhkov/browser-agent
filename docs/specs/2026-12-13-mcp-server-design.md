@@ -36,8 +36,7 @@ Newline-delimited JSON-RPC 2.0:
   unexpected throw -32603.
 - A tool failure is a result with `isError: true`: invalid arguments (the zod issues), a
   refused path, or a tool output with a top-level `error`.
-- Tool calls run one at a time in arrival order (one browser, one page; a recording swaps
-  the context). `ping` and `tools/list` are answered at once.
+- Tool calls run one at a time in arrival order (one browser, one page). `ping` and `tools/list` are answered at once.
 - stdout carries only JSON-RPC. Logs go to stderr and never contain env values or tool
   arguments (typed text may be a secret).
 - No tool result carries the `user:pass@` of a URL: Chromium keeps the credentials of
@@ -58,7 +57,7 @@ overlay on the app under test) and `controllerBridge` over it.
 | `browse_open`, `browse_snapshot`, `browse_screenshot`, `browse_act`, `browse_read`, `browse_tabs`, `browse_find_images` | `executeBrowseTool` with the descriptions and zod schemas of `browseToolDefinitions` |
 | `browse_assert` | `executeQaAssert` (the `qa_assert` executor) with `qaAssertDefinition`'s schema |
 | `save_screenshot` | `page.screenshot({ type: "png", fullPage })` of the current page |
-| `start_recording`, `stop_recording` | a context swap with `recordVideo` |
+| `start_recording`, `stop_recording` | `page.screencast` on the current page |
 
 - `browse_open`: its schema makes `url` optional. A `url` starting with `/` (not `//`)
   resolves against `APP_URL`; no `url` opens `APP_URL`. Without `APP_URL` both are refused.
@@ -72,12 +71,18 @@ overlay on the app under test) and `controllerBridge` over it.
   made), and refused when the path itself is a symlink (`lstat`; checked again before
   `stop_recording` saves the video). The extension must be `.png` / `.webm`. The result
   carries the path relative to the working directory.
-- Recording: Playwright records a video only for a context made with `recordVideo`, so
-  `start_recording` makes a new context with the old context's `storageState` and reopens
-  the current URL (http, https, file or data); `stop_recording` swaps back the same way,
-  then `video.saveAs(path)`. In-page state outside the URL and storage is lost, and only the
-  first page of the recording context is in the video. Closing the server during a
-  recording saves the video (best effort).
+- Recording: `start_recording` calls `page.screencast.start({ path, size })` on the current
+  page (Playwright 1.59+; with an older playwright-core it fails with a clear error, the peer
+  range stays ^1.55). The page is not touched, so sessionStorage, window state, typed text,
+  open dialogs, tab ids and controller snapshots all survive. The screencast writes into a
+  private temp directory; `stop_recording` stops it and copies the file to the requested path
+  (symlink check right before the copy). Only the tab that was current at the start is in the
+  video. If that tab is closed before `stop_recording`, `screencast.stop()` fails, but
+  Playwright still finishes its own file in the browser's `artifactsDir` (a temp directory the
+  session makes); the session waits until that file stops growing and saves it, so the video
+  ends at the close. When the copy to the requested path fails (folder removed, symlink), the
+  temp file is kept and the error names it. Closing the server during a recording stops the
+  screencast (5 s limit) and saves the video (best effort).
 
 ### Input schemas
 
