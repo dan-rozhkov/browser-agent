@@ -1,7 +1,7 @@
 import { z } from "zod";
 import {
   DEFAULT_DECISION_MODEL,
-  isOpenAIDecisions,
+  isOpenRouterDecisions,
   SystemOneAuthError,
   SystemOneError,
   SystemOneRateLimitError,
@@ -38,8 +38,9 @@ const RETRY_BASE_DELAY_MS = 500;
 // through both. Deliberately well under REQUEST_TIMEOUT_MS so a capped sleep
 // still leaves room for the retry's own fetch.
 const MAX_RETRY_AFTER_MS = 10_000;
-// OpenAI Decisions (e.g. openai/gpt-6-luna-decisions) speak the same
-// System One contract on OpenRouter; see createSystemOneClient.
+// OpenAI Decisions (openai/gpt-6-luna-decisions) and Google Decisions
+// (google/gemini-decision-2) speak the same System One contract on
+// OpenRouter; see createSystemOneClient.
 export const OPENROUTER_DECISIONS_BASE_URL = "https://openrouter.ai/api/v1";
 
 // --- Response validation ------------------------------------------------
@@ -232,13 +233,13 @@ function abortableSleep(
 }
 
 export interface SystemOneClientOptions {
-  /** TypeSafe key. Required unless `model` is an OpenAI Decisions model. */
+  /** TypeSafe key. Required unless `model` is served by OpenRouter (`openai/...`, `google/...`). */
   apiKey?: string;
-  /** Default "jev-latest". An `openai/...` id routes to OpenRouter (see below). */
+  /** Default "jev-latest". An `openai/...` or `google/...` id routes to OpenRouter (see below). */
   model?: string;
   /** Default: the TypeSafe API URL. */
   baseUrl?: string;
-  /** Required (and used instead of `apiKey`) when `model` is an OpenAI Decisions model. */
+  /** Required (and used instead of `apiKey`) when `model` is served by OpenRouter (`openai/...`, `google/...`). */
   openRouterApiKey?: string;
   fetch?: typeof fetch;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -252,16 +253,16 @@ export function createSystemOneClient(opts: SystemOneClientOptions): DecisionCli
   const sleepFn: (ms: number, signal: AbortSignal) => Promise<void> = opts.sleep ?? defaultSleep;
   const decisionModel = opts.model ?? DEFAULT_SYSTEMONE_MODEL;
   const model = decisionModel;
-  // OpenAI Decisions models are served by OpenRouter under the same
-  // contract, so switching between Jev and Luna is `model` alone:
+  // OpenAI and Google Decisions models are served by OpenRouter under the
+  // same contract, so switching between Jev, Luna and Gemini is `model` alone:
   // the TypeSafe key and base URL stay in place for the way back.
-  const viaOpenRouter = isOpenAIDecisions(decisionModel);
+  const viaOpenRouter = isOpenRouterDecisions(decisionModel);
   const apiKey = viaOpenRouter ? opts.openRouterApiKey : opts.apiKey;
   // Only the key of the selected route is needed; the other is unused.
   if (!apiKey) {
     throw new Error(
       viaOpenRouter
-        ? `createSystemOneClient: openRouterApiKey is required for the OpenAI Decisions model "${decisionModel}"`
+        ? `createSystemOneClient: openRouterApiKey is required for the OpenRouter decision model "${decisionModel}"`
         : "createSystemOneClient: apiKey is required",
     );
   }
@@ -279,9 +280,9 @@ export function createSystemOneClient(opts: SystemOneClientOptions): DecisionCli
         ? AbortSignal.any([timeoutSignal, signal])
         : timeoutSignal;
 
-      // OpenAI Decisions compatibility: a choice with a single option is
-      // answered locally (only OpenAI Decisions models 400 on < 2 choices;
-      // Jev still receives it as before). A question the vendor refuses (its
+      // OpenRouter compatibility: a choice with a single option is answered
+      // locally (OpenAI and Google Decisions models 400 on < 2 choices; Jev
+      // still receives it as before). A question the vendor refuses (its
       // exact 502 refusal error) is dropped — never answered with a made-up
       // value — and the rest resent, up to MAX_ROUNDS rounds in total.
       const localSingleOption = viaOpenRouter;

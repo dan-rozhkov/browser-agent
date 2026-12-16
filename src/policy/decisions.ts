@@ -165,6 +165,18 @@ export function isOpenAIDecisions(model: string | undefined): boolean {
   return (model ?? "").toLowerCase().startsWith("openai/");
 }
 
+/** Google Decisions models (Gemini Decision, `google/...`). Case-insensitive. */
+export function isGoogleDecisions(model: string | undefined): boolean {
+  return (model ?? "").toLowerCase().startsWith("google/");
+}
+
+/** Decision models that OpenRouter serves under the System One contract.
+ * This decides the route and the key only. The prompt profile of a step
+ * policy is a separate choice (see `isOpenAIDecisions`). */
+export function isOpenRouterDecisions(model: string | undefined): boolean {
+  return isOpenAIDecisions(model) || isGoogleDecisions(model);
+}
+
 /** System One "jev*" models (text-only). Case-insensitive. */
 export function isJevModel(model: string | undefined): boolean {
   return (model ?? "").toLowerCase().startsWith("jev");

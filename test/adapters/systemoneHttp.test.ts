@@ -98,16 +98,16 @@ describe("createSystemOneClient", () => {
     expect(result.usage).toEqual({ input_tokens: 10, output_tokens: 5 });
   });
 
-  it("sends an OpenAI Decisions model to OpenRouter with the OpenRouter key", async () => {
-    const fetchFn = vi.fn(async () => jsonResponse({ ...goodResponseBody, model: "openai/gpt-6-luna-decisions" }));
-    const client = createSystemOneClient({ apiKey: "typesafe-key", openRouterApiKey: "or-key", model: "openai/gpt-6-luna-decisions", fetch: fetchFn as unknown as typeof fetch, sleep: noSleep });
+  it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-2"])("sends %s to OpenRouter with the OpenRouter key", async (model) => {
+    const fetchFn = vi.fn(async () => jsonResponse({ ...goodResponseBody, model }));
+    const client = createSystemOneClient({ apiKey: "typesafe-key", openRouterApiKey: "or-key", model, fetch: fetchFn as unknown as typeof fetch, sleep: noSleep });
 
     await client!.evaluate({ state: "hello world", questions });
 
     const [url, init] = (fetchFn as ReturnType<typeof vi.fn>).mock.calls[0];
     expect(String(url)).toBe("https://openrouter.ai/api/v1/systemone");
     expect(init.headers).toMatchObject({ Authorization: "Bearer or-key" });
-    expect(JSON.parse(init.body).model).toBe("openai/gpt-6-luna-decisions");
+    expect(JSON.parse(init.body).model).toBe(model);
   });
 
   it("throws when the response is missing an answer for a requested question", async () => {
@@ -365,9 +365,9 @@ describe("createSystemOneClient", () => {
     const refusal = (id: string) =>
       jsonResponse({ error: { message: `OpenAI refused to answer question "${id}"`, code: 502 } }, 502);
 
-    it("answers a 1-option choice locally and skips the call when nothing remains", async () => {
+    it.each(["openai/gpt-6-luna-decisions", "google/gemini-decision-2"])("%s: answers a 1-option choice locally and skips the call when nothing remains", async (model) => {
       const fetchFn = vi.fn();
-      const res = await mk(fetchFn).evaluate({ state: "s", questions: one });
+      const res = await mk(fetchFn, model).evaluate({ state: "s", questions: one });
       expect(fetchFn).not.toHaveBeenCalled();
       expect(res.answers.solo).toEqual({
         type: "choice",

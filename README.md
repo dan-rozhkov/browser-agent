@@ -1370,7 +1370,7 @@ runtime. Only the adapters (`playwright`, `ai-sdk`) bring in peer dependencies.
 | `TYPESAFE_API_KEY` | `createSystemOneClient({ apiKey })` |
 | `STRUCTURED_MODEL` | `BrowsePolicyOptions.models.structured` |
 | `BROWSE_CASCADE_MODEL` | `BrowsePolicyOptions.models.cascade` |
-| `OPENROUTER_API_KEY` (Luna decisions) | `createSystemOneClient({ openRouterApiKey })` |
+| `OPENROUTER_API_KEY` (Luna and Gemini decisions) | `createSystemOneClient({ openRouterApiKey })` |
 | loop Zustand permissions store | `RunBrowseTaskOptions.permissions` |
 | `localStorage` action cache | `RunBrowseTaskOptions.storage` |
 
