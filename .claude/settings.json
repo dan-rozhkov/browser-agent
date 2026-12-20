@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "~/.claude/hooks/stop-verify 'npm run -s test'",
+            "command": "~/.claude/hooks/stop-verify 'npm run -s lint' 'npm run -s test'",
             "timeout": 900
           }
         ]
